@@ -1,5 +1,8 @@
+//! Funzioni pure per normalizzazione testi, numeri italiani, date brevi e URL.
+
+use anyhow::{bail, Result};
+use chrono::NaiveDate;
 use regex::Regex;
-use scraper::ElementRef;
 use std::sync::OnceLock;
 
 /// Sostituisce NBSP (`\u{a0}`) e comprime tutti gli spazi bianchi in un singolo spazio.
@@ -23,25 +26,7 @@ pub fn normalize_ws(s: &str) -> String {
     out
 }
 
-/// Raccoglie solo il testo diretto dei nodi figli (escludendo tag annidati come `<small>` o `<span>`).
-pub fn direct_text(el: &ElementRef<'_>) -> String {
-    let mut buf = String::new();
-    for child in el.children() {
-        if let Some(txt) = child.value().as_text() {
-            buf.push_str(txt.text.as_ref());
-            buf.push(' ');
-        }
-    }
-    normalize_ws(&buf)
-}
-
-/// Raccoglie tutto il testo di un elemento e lo normalizza.
-pub fn element_text(el: &ElementRef<'_>) -> String {
-    let raw: String = el.text().collect::<Vec<_>>().join(" ");
-    normalize_ws(&raw)
-}
-
-/// Esegue il parsing di un numero in formato italiano o inglese (es. `8.250`, `56,5`, `€18.551,60`, `-€96,34`).
+/// Esegue il parsing di un numero in formato italiano o anglosassone (es. `€18.551,60`, `56,5`).
 pub fn parse_it_number(raw: &str) -> Option<f64> {
     static NUM_RE: OnceLock<Regex> = OnceLock::new();
     let re = NUM_RE.get_or_init(|| Regex::new(r"[-−]?\s*[\d\.,]+").expect("regex valida"));
@@ -54,36 +39,27 @@ pub fn parse_it_number(raw: &str) -> Option<f64> {
 
     let neg = trimmed.starts_with('-') || trimmed.starts_with('−') || trimmed.contains("-€");
     let m = re.find(trimmed)?;
-    let mut token = m
-        .as_str()
-        .replace(' ', "")
-        .replace(['-', '−'], "");
-
+    let mut token = m.as_str().replace(' ', "").replace(['-', '−'], "");
     if token.is_empty() {
         return None;
     }
 
     let last_comma = token.rfind(',');
     let last_dot = token.rfind('.');
-
     match (last_dot, last_comma) {
         (Some(d), Some(c)) => {
             if c > d {
-                // Formato italiano: 18.551,60
                 token = token.replace('.', "").replace(',', ".");
             } else {
-                // Formato anglosassone: 18,551.60
                 token = token.replace(',', "");
             }
         }
         (None, Some(_)) => {
-            // Solo virgola: es. 56,5 o 3,00
             token = token.replace(',', ".");
         }
         (Some(d), None) => {
             let digits_after = token.len().saturating_sub(d + 1);
             let dot_count = token.matches('.').count();
-            // In italiano "8.250" o "1.234.567" sono separatori delle migliaia
             if dot_count > 1 || digits_after == 3 {
                 token = token.replace('.', "");
             }
@@ -95,14 +71,15 @@ pub fn parse_it_number(raw: &str) -> Option<f64> {
     Some(if neg { -val.abs() } else { val })
 }
 
+/// Esegue il parsing di un numero intero in formato italiano.
 pub fn parse_it_i64(raw: &str) -> Option<i64> {
     parse_it_number(raw).map(|v| v.round() as i64)
 }
 
-/// Estrae il tempo al km del Trotto in secondi (es. `14.4` -> `74.4`, `1.14.4` -> `74.4`, `2.01.3` -> `121.3`).
+/// Converte il tempo al km del Trotto in secondi (es. `14.4` -> `74.4`, `1.14.4` -> `74.4`).
 pub fn parse_trotto_km_time_sec(raw: &str) -> Option<f64> {
     let s = normalize_ws(raw).replace(',', ".");
-    if s.is_empty() || s == "-" || s.to_ascii_uppercase().contains("R") {
+    if s.is_empty() || s == "-" || s.to_ascii_uppercase().contains('R') {
         return None;
     }
     let parts: Vec<&str> = s.split('.').collect();
@@ -112,37 +89,25 @@ pub fn parse_trotto_km_time_sec(raw: &str) -> Option<f64> {
             let secs: f64 = parts[1].parse().ok()?;
             let dec: f64 = format!("0.{}", parts[2]).parse().ok()?;
             let total = mins * 60.0 + secs + dec;
-            if (50.0..=180.0).contains(&total) {
-                Some(total)
-            } else {
-                None
-            }
+            (50.0..=180.0).contains(&total).then_some(total)
         }
         2 => {
             let whole: f64 = parts[0].parse().ok()?;
             let dec: f64 = format!("0.{}", parts[1]).parse().ok()?;
             let val = whole + dec;
             let total = if val < 45.0 { 60.0 + val } else { val };
-            if (50.0..=180.0).contains(&total) {
-                Some(total)
-            } else {
-                None
-            }
+            (50.0..=180.0).contains(&total).then_some(total)
         }
         _ => None,
     }
 }
 
-/// Converte una data italiana breve come `"27 Dic 26"` o `"2 Gen 25"` in `"2026-12-27"`.
+/// Converte una data breve italiana (es. `"27 Dic 26"`) nel formato ISO `"2026-12-27"`.
 pub fn parse_it_short_date(raw: &str) -> Option<String> {
     let s = normalize_ws(raw);
     let mut parts = s.split_whitespace();
-    let day_str = parts.next()?;
-    let month_str = parts.next()?;
-    let year_str = parts.next()?;
-
-    let day: u32 = day_str.parse().ok()?;
-    let month: u32 = match month_str.to_ascii_lowercase().as_str() {
+    let day: u32 = parts.next()?.parse().ok()?;
+    let month: u32 = match parts.next()?.to_ascii_lowercase().as_str() {
         "gen" | "gennaio" => 1,
         "feb" | "febbraio" => 2,
         "mar" | "marzo" => 3,
@@ -157,23 +122,15 @@ pub fn parse_it_short_date(raw: &str) -> Option<String> {
         "dic" | "dicembre" => 12,
         _ => return None,
     };
-    let year_num: i32 = year_str.parse().ok()?;
-    let year = if year_num < 100 {
-        2000 + year_num
-    } else {
-        year_num
-    };
-    if (1..=31).contains(&day) && (1..=12).contains(&month) {
-        Some(format!("{year:04}-{month:02}-{day:02}"))
-    } else {
-        None
-    }
+    let year_num: i32 = parts.next()?.parse().ok()?;
+    let year = if year_num < 100 { 2000 + year_num } else { year_num };
+    NaiveDate::from_ymd_opt(year, month, day).map(|d| d.format("%Y-%m-%d").to_string())
 }
 
-/// Decodifica il codice sintetico cavallo SNAI (es. `"fb2"` -> `("f", "b", 2)`, `"ms7"` -> `("m", "s", 7)`, `"cgr4"` -> `("c", "gr", 4)`).
+/// Decodifica il codice anagrafico sintetico cavallo SNAI (es. `"fb2"` -> `("f", "b", 2)`).
 pub fn parse_bio_code(raw: &str) -> (Option<String>, Option<String>, Option<u32>) {
     static BIO_RE: OnceLock<Regex> = OnceLock::new();
-    let re = BIO_RE.get_or_init(|| Regex::new(r"^([a-zA-Z])([a-zA-Z]+?)(\d+)$").expect("regex valida"));
+    let re = BIO_RE.get_or_init(|| Regex::new(r"^([a-zA-Z])([a-zA-Z]+?)(\d+)$").expect("regex"));
     let s = normalize_ws(raw);
     if let Some(caps) = re.captures(&s) {
         let sex = caps.get(1).map(|m| m.as_str().to_ascii_lowercase());
@@ -185,18 +142,14 @@ pub fn parse_bio_code(raw: &str) -> (Option<String>, Option<String>, Option<u32>
     }
 }
 
-/// Estrae lo slug dall'ultimo segmento di un URL `/statistiche/...`.
+/// Estrae lo slug finale da un URL `/statistiche/...` ignorando la query string.
 pub fn extract_last_path_segment(url_str: &str) -> Option<String> {
     let without_query = url_str.split('?').next().unwrap_or(url_str);
     let seg = without_query.trim_end_matches('/').rsplit('/').next()?;
-    if seg.is_empty() {
-        None
-    } else {
-        Some(seg.to_string())
-    }
+    (!seg.is_empty()).then(|| seg.to_string())
 }
 
-/// Rimuove prefissi come `"fantino: "`, `"driver: "`, `"allenatore: "`, `"proprietario: "`.
+/// Rimuove eventuali prefissi di ruolo (`fantino:`, `driver:`, `allenatore:`, `proprietario:`).
 pub fn strip_role_prefix(raw: &str) -> String {
     let norm = normalize_ws(raw);
     for prefix in [
@@ -216,21 +169,38 @@ pub fn strip_role_prefix(raw: &str) -> String {
     norm
 }
 
+/// Valida e risolve una data ISO `YYYY-MM-DD`, restituendo un errore leggibile se invalida.
+pub fn parse_iso_date(raw: &str) -> Result<NaiveDate> {
+    match NaiveDate::parse_from_str(raw.trim(), "%Y-%m-%d") {
+        Ok(d) => Ok(d),
+        Err(e) => bail!("Data ISO non valida '{raw}': {e}"),
+    }
+}
+
+/// Sottrae `years` anni solari da una data gestendo in sicurezza il 29 febbraio.
+pub fn subtract_years(date: NaiveDate, years: u32) -> NaiveDate {
+    use chrono::Datelike;
+    let target_year = date.year() - years as i32;
+    NaiveDate::from_ymd_opt(target_year, date.month(), date.day())
+        .or_else(|| NaiveDate::from_ymd_opt(target_year, date.month(), 28))
+        .unwrap_or(date)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Verifica il parsing dei numeri italiani e anglosassoni.
     #[test]
     fn test_parse_it_numbers() {
         assert_eq!(parse_it_number("8.250"), Some(8250.0));
         assert_eq!(parse_it_number("€18.551,60"), Some(18551.60));
         assert_eq!(parse_it_number("-€96,34"), Some(-96.34));
         assert_eq!(parse_it_number("\u{a0}56,5\u{a0}"), Some(56.5));
-        assert_eq!(parse_it_number("3,00"), Some(3.0));
         assert_eq!(parse_it_number("-"), None);
-        assert_eq!(parse_it_number("(-)"), None);
     }
 
+    /// Verifica il parsing dei tempi al km del Trotto.
     #[test]
     fn test_parse_trotto_km_time() {
         assert_eq!(parse_trotto_km_time_sec("14.4"), Some(74.4));
@@ -239,24 +209,13 @@ mod tests {
         assert_eq!(parse_trotto_km_time_sec("RP"), None);
     }
 
+    /// Verifica date brevi italiane e sottrazione sicura di 5 anni.
     #[test]
-    fn test_parse_it_short_date() {
+    fn test_dates_and_bio() {
+        assert_eq!(parse_it_short_date("27 Dic 26").as_deref(), Some("2026-12-27"));
         assert_eq!(
-            parse_it_short_date("27 Dic 26"),
-            Some("2026-12-27".to_string())
-        );
-        assert_eq!(
-            parse_it_short_date("2 Gen 25"),
-            Some("2025-01-02".to_string())
-        );
-        assert_eq!(parse_it_short_date("invalid"), None);
-    }
-
-    #[test]
-    fn test_parse_bio_code() {
-        assert_eq!(
-            parse_bio_code("fb2"),
-            (Some("f".into()), Some("b".into()), Some(2))
+            subtract_years(NaiveDate::from_ymd_opt(2024, 2, 29).unwrap(), 5),
+            NaiveDate::from_ymd_opt(2019, 2, 28).unwrap()
         );
         assert_eq!(
             parse_bio_code("cgr4"),

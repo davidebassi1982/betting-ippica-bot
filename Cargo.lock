@@ -516,25 +516,19 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "betting-ippica-bot"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
  "clap",
  "comfy-table",
  "csv",
- "eframe",
- "egui_extras",
- "regex",
- "reqwest",
- "rusqlite",
- "scraper",
+ "ippica-contracts",
+ "libloading",
  "serde",
  "serde_json",
- "tokio",
  "tracing",
  "tracing-subscriber",
- "url",
 ]
 
 [[package]]
@@ -2148,6 +2142,72 @@ name = "ipnet"
 version = "2.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
+
+[[package]]
+name = "ippica-contracts"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "regex",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "ippica-gui"
+version = "0.2.0"
+dependencies = [
+ "chrono",
+ "eframe",
+ "egui_extras",
+ "ippica-contracts",
+]
+
+[[package]]
+name = "ippica-http"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "ippica-contracts",
+ "reqwest",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "ippica-parser"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "ippica-contracts",
+ "regex",
+ "scraper",
+ "url",
+]
+
+[[package]]
+name = "ippica-quant"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "ippica-contracts",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "ippica-storage"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "ippica-contracts",
+ "rusqlite",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "is_terminal_polyfill"
@@ -4144,19 +4204,7 @@ dependencies = [
  "mio",
  "pin-project-lite",
  "socket2",
- "tokio-macros",
  "windows-link 0.101.0",
-]
-
-[[package]]
-name = "tokio-macros"
-version = "2.7.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "78773a2a397f451582ce068015985c33193cf6dea8b74d2a639fe457b2f07b0e"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.11",
 ]
 
 [[package]]

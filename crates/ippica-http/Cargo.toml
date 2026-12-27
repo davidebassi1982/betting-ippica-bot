@@ -1,0 +1,16 @@
+[package]
+name = "ippica-http"
+version.workspace = true
+edition.workspace = true
+description = "DLL per il download HTTP concorrente con cookie store e retry su https://ippica.snai.it/"
+
+[lib]
+name = "ippica_http"
+crate-type = ["cdylib"]
+
+[dependencies]
+ippica-contracts = { path = "../ippica-contracts" }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "cookies", "gzip", "brotli", "deflate"] }
+url = "2"
+anyhow = "1"

@@ -1,0 +1,15 @@
+[package]
+name = "ippica-gui"
+version.workspace = true
+edition.workspace = true
+description = "DLL interfaccia grafica nativa eframe/egui con archivio 5 anni, WFO e grafici"
+
+[lib]
+name = "ippica_gui"
+crate-type = ["cdylib"]
+
+[dependencies]
+ippica-contracts = { path = "../ippica-contracts" }
+eframe = "0.31"
+egui_extras = "0.31"
+chrono = { version = "0.4", features = ["serde"] }

@@ -1,0 +1,16 @@
+[package]
+name = "ippica-quant"
+version.workspace = true
+edition.workspace = true
+description = "DLL per pronostici probabilistici, valutazione post-corsa e Walk-Forward Optimization"
+
+[lib]
+name = "ippica_quant"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ippica-contracts = { path = "../ippica-contracts" }
+chrono = { version = "0.4", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"

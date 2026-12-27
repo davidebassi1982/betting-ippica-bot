@@ -1,0 +1,468 @@
+//! Esportazione C-ABI e shell principale della GUI nativa in `ippica_gui.dll`.
+
+mod charts;
+mod tab_archive;
+mod tab_races;
+mod tab_results;
+mod tab_wfo;
+
+use chrono::{Duration, NaiveDate};
+use eframe::egui::{self, Color32, RichText, Stroke};
+use ippica_contracts::{
+    ArchiveOverview, Discipline, EvaluationSummary, GuiCommand, GuiEvent, GuiHostBridge,
+    ModelParams, PastPerformanceRow, RacePrediction, ScopeKind, SyncProgress, WfoConfig,
+    WfoResult, WfoRunRecord,
+};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::Arc;
+use std::time::{Duration as StdDuration, Instant};
+
+/// Scheda attiva dell'interfaccia grafica.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveTab {
+    Races,
+    Results,
+    Archive,
+    Wfo,
+}
+
+/// Stato completo della finestra desktop.
+struct IppicaGuiApp {
+    cmd_tx: Sender<GuiCommand>,
+    evt_rx: Receiver<GuiEvent>,
+    stop_flag: Arc<AtomicBool>,
+    today_date: String,
+    selected_date: String,
+    dates: Vec<String>,
+    active_tab: ActiveTab,
+    scope: ScopeKind,
+    discipline: Option<Discipline>,
+    search: String,
+    only_recommended_bets: bool,
+    show_selected_date_all: bool,
+    auto_refresh_mins: u64,
+    last_refresh: Option<Instant>,
+    busy: bool,
+    progress: Option<SyncProgress>,
+    status_msg: String,
+    active_params: ModelParams,
+    races: Vec<RacePrediction>,
+    upcoming: Vec<RacePrediction>,
+    evaluation: Option<EvaluationSummary>,
+    selected_race_id: Option<i64>,
+    horse_modal: Option<(String, String, Vec<PastPerformanceRow>)>,
+    archive_from: String,
+    archive_to: String,
+    archive_force_zero: bool,
+    archive_reset_armed: bool,
+    archive_overview: ArchiveOverview,
+    wfo_config: WfoConfig,
+    wfo_start_input: String,
+    wfo_start_initialized: bool,
+    wfo_result: Option<WfoResult>,
+    wfo_history: Vec<WfoRunRecord>,
+    chart_mode: u8,
+    frames_rendered: u32,
+    exit_after_frames: Option<u32>,
+}
+
+/// Individua la data di inizio della serie continua più recente in `synced_dates`.
+fn detect_contiguous_start(synced_dates: &[String]) -> Option<String> {
+    if synced_dates.is_empty() {
+        return None;
+    }
+    let mut parsed: Vec<NaiveDate> = synced_dates
+        .iter()
+        .filter_map(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+        .collect();
+    if parsed.is_empty() {
+        return None;
+    }
+    parsed.sort();
+    let mut cur = *parsed.last().unwrap();
+    for d in parsed.iter().rev().skip(1) {
+        if (cur - *d).num_days() <= 7 {
+            cur = *d;
+        } else {
+            break;
+        }
+    }
+    Some(cur.format("%Y-%m-%d").to_string())
+}
+
+impl IppicaGuiApp {
+    /// Inizializza lo stato della GUI e richiede i dati iniziali al worker host.
+    fn new(_ctx: egui::Context, bridge: GuiHostBridge) -> Self {
+        let today = bridge.config.today_date.clone();
+        let default_from = NaiveDate::parse_from_str(&today, "%Y-%m-%d")
+            .map(|d| (d - Duration::days(89)).format("%Y-%m-%d").to_string())
+            .unwrap_or_else(|_| today.clone());
+        let active_tab = match bridge.config.initial_tab.as_deref() {
+            Some("results") => ActiveTab::Results,
+            Some("archive") => ActiveTab::Archive,
+            Some("wfo") => ActiveTab::Wfo,
+            _ => ActiveTab::Races,
+        };
+        let wfo_config = WfoConfig {
+            today_date: today.clone(),
+            ..Default::default()
+        };
+        let app = Self {
+            cmd_tx: bridge.cmd_tx,
+            evt_rx: bridge.evt_rx,
+            stop_flag: bridge.stop_flag,
+            today_date: today.clone(),
+            selected_date: today.clone(),
+            dates: Vec::new(),
+            active_tab,
+            scope: ScopeKind::All,
+            discipline: None,
+            search: String::new(),
+            only_recommended_bets: false,
+            show_selected_date_all: false,
+            auto_refresh_mins: bridge.config.auto_refresh_mins,
+            last_refresh: None,
+            busy: false,
+            progress: None,
+            status_msg: "Pronto".into(),
+            active_params: ModelParams::default(),
+            races: Vec::new(),
+            upcoming: Vec::new(),
+            evaluation: None,
+            selected_race_id: None,
+            horse_modal: None,
+            archive_from: default_from.clone(),
+            archive_to: today.clone(),
+            archive_force_zero: false,
+            archive_reset_armed: false,
+            archive_overview: ArchiveOverview::default(),
+            wfo_config,
+            wfo_start_input: String::new(),
+            wfo_start_initialized: false,
+            wfo_result: None,
+            wfo_history: Vec::new(),
+            chart_mode: 0,
+            frames_rendered: 0,
+            exit_after_frames: bridge.config.exit_after_frames,
+        };
+        let _ = app.cmd_tx.send(GuiCommand::LoadDate {
+            date: today.clone(),
+            params: app.active_params.clone(),
+        });
+        let _ = app.cmd_tx.send(GuiCommand::RefreshArchiveOverview {
+            from_date: default_from,
+            to_date: today,
+        });
+        if !bridge.config.no_initial_sync {
+            let _ = app.cmd_tx.send(GuiCommand::SyncFast {
+                giorno: "oggi".into(),
+                params: app.active_params.clone(),
+            });
+        }
+        app
+    }
+
+    /// Richiede l'arresto immediato della sincronizzazione archivio tramite flag atomico.
+    fn trigger_stop(&mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        self.status_msg = "Arresto sincronizzazione in corso...".into();
+    }
+
+    /// Elabora tutti gli eventi asincroni ricevuti dal thread orchestratore host.
+    fn drain_events(&mut self) {
+        while let Ok(evt) = self.evt_rx.try_recv() {
+            match evt {
+                GuiEvent::DataLoaded { date, dates, races, upcoming, evaluation, active_params } => {
+                    self.selected_date = date;
+                    self.dates = dates;
+                    self.races = races;
+                    self.upcoming = upcoming;
+                    self.evaluation = Some(evaluation);
+                    self.active_params = active_params;
+                    self.busy = false;
+                    self.progress = None;
+                }
+                GuiEvent::Progress(p) => {
+                    self.status_msg = p.message.clone();
+                    self.progress = Some(p);
+                    self.busy = true;
+                }
+                GuiEvent::SyncFinished { date, dates, races, upcoming, evaluation, message, timestamp } => {
+                    self.selected_date = date;
+                    self.dates = dates;
+                    self.races = races;
+                    self.upcoming = upcoming;
+                    self.evaluation = Some(evaluation);
+                    self.busy = false;
+                    self.progress = None;
+                    self.last_refresh = Some(Instant::now());
+                    self.status_msg = format!("{message} ({timestamp})");
+                }
+                GuiEvent::ArchiveOverview(ov) => {
+                    if !self.wfo_start_initialized {
+                        let start = detect_contiguous_start(&ov.synced_dates)
+                            .or_else(|| ov.oldest_race_date.clone());
+                        if let Some(s) = start {
+                            self.wfo_start_input = s.clone();
+                            self.wfo_config.start_date = Some(s);
+                            self.wfo_start_initialized = true;
+                        }
+                    }
+                    self.archive_overview = ov;
+                }
+                GuiEvent::ArchiveFinished { overview, message } => {
+                    self.archive_overview = overview;
+                    self.busy = false;
+                    self.progress = None;
+                    self.stop_flag.store(false, Ordering::SeqCst);
+                    self.status_msg = message;
+                }
+                GuiEvent::WfoFinished { result, history } => {
+                    self.wfo_result = Some(result);
+                    self.wfo_history = history;
+                    self.busy = false;
+                    self.progress = None;
+                    self.status_msg = "Walk-Forward Optimization completato.".into();
+                }
+                GuiEvent::WfoHistoryLoaded { history, latest, active_params } => {
+                    self.wfo_history = history;
+                    if self.wfo_result.is_none() { self.wfo_result = latest; }
+                    self.active_params = active_params;
+                }
+                GuiEvent::DatabaseReset { overview, message } => {
+                    self.archive_overview = overview;
+                    self.races.clear();
+                    self.upcoming.clear();
+                    self.evaluation = None;
+                    self.wfo_result = None;
+                    self.wfo_history.clear();
+                    self.selected_race_id = None;
+                    self.archive_reset_armed = false;
+                    self.wfo_start_initialized = false;
+                    self.wfo_start_input.clear();
+                    self.wfo_config.start_date = None;
+                    self.busy = false;
+                    self.progress = None;
+                    self.status_msg = message;
+                }
+                GuiEvent::HorseHistory { horse_id, rows } => {
+                    if let Some(ref mut m) = self.horse_modal {
+                        if m.0 == horse_id { m.2 = rows; }
+                    }
+                }
+                GuiEvent::Error(e) => {
+                    self.busy = false;
+                    self.progress = None;
+                    self.status_msg = format!("Errore: {e}");
+                }
+            }
+        }
+    }
+
+    /// Filtra un elenco di corse secondo ambito, disciplina e ricerca testuale.
+    fn apply_filters<'a>(&self, source: &'a [RacePrediction]) -> Vec<&'a RacePrediction> {
+        let q = self.search.trim().to_ascii_lowercase();
+        source
+            .iter()
+            .filter(|r| match self.scope {
+                ScopeKind::Italia => !r.is_foreign,
+                ScopeKind::Estero => r.is_foreign,
+                ScopeKind::All => true,
+            })
+            .filter(|r| self.discipline.map(|d| r.discipline == d).unwrap_or(true))
+            .filter(|r| {
+                q.is_empty()
+                    || r.track_name.to_ascii_lowercase().contains(&q)
+                    || r.race_name.to_ascii_lowercase().contains(&q)
+                    || r.predictions.iter().any(|p| p.horse_name.to_ascii_lowercase().contains(&q))
+            })
+            .collect()
+    }
+
+    /// Mostra la barra superiore con titolo, selettore data, pulsanti sync, STOP e tab.
+    fn render_top_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("SNAI Ippica Bot").strong().size(18.0).color(Color32::from_rgb(96, 178, 255)));
+            ui.separator();
+            egui::ComboBox::from_id_salt("date_sel")
+                .selected_text(&self.selected_date)
+                .show_ui(ui, |ui| {
+                    for d in self.dates.clone() {
+                        if ui.selectable_label(self.selected_date == d, &d).clicked() {
+                            self.selected_date = d.clone();
+                            let _ = self.cmd_tx.send(GuiCommand::LoadDate { date: d, params: self.active_params.clone() });
+                        }
+                    }
+                });
+            if ui.add_enabled(!self.busy, egui::Button::new("Aggiorna Live")).clicked() {
+                self.busy = true;
+                let _ = self.cmd_tx.send(GuiCommand::SyncFast { giorno: "oggi".into(), params: self.active_params.clone() });
+            }
+            if ui.add_enabled(!self.busy, egui::Button::new("Sync Completo")).clicked() {
+                self.busy = true;
+                let _ = self.cmd_tx.send(GuiCommand::SyncFull { giorno: "oggi".into(), params: self.active_params.clone() });
+            }
+            if self.busy && ui.button(RichText::new("STOP").color(Color32::RED).strong()).clicked() {
+                self.trigger_stop();
+            }
+            ui.separator();
+            ui.selectable_value(&mut self.active_tab, ActiveTab::Races, "Corse & Pronostici");
+            ui.selectable_value(&mut self.active_tab, ActiveTab::Results, "Risultati vs Pronostici");
+            ui.selectable_value(&mut self.active_tab, ActiveTab::Archive, "Archivio Storico");
+            ui.selectable_value(&mut self.active_tab, ActiveTab::Wfo, "Walk-Forward & Grafici");
+        });
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&self.status_msg).color(Color32::LIGHT_GRAY).size(12.0));
+            if let Some(ref p) = self.progress {
+                let frac = if p.total > 0 { p.done as f32 / p.total as f32 } else { 0.0 };
+                ui.add(egui::ProgressBar::new(frac.clamp(0.0, 1.0)).desired_width(180.0).show_percentage());
+            }
+        });
+    }
+
+    /// Inoltra un comando dalla tab verso il thread worker gestendo flag di stop e busy.
+    fn dispatch_cmd(&mut self, cmd: GuiCommand) {
+        if matches!(cmd, GuiCommand::SyncArchive { .. }) {
+            self.stop_flag.store(false, Ordering::SeqCst);
+        }
+        if !matches!(cmd, GuiCommand::RefreshArchiveOverview { .. }) {
+            self.busy = true;
+        }
+        let _ = self.cmd_tx.send(cmd);
+    }
+}
+
+impl eframe::App for IppicaGuiApp {
+    /// Ciclo di rendering principale eseguito da `eframe`.
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.drain_events();
+        if self.auto_refresh_mins > 0 && !self.busy {
+            if let Some(last) = self.last_refresh {
+                if last.elapsed() >= StdDuration::from_secs(self.auto_refresh_mins * 60) {
+                    self.busy = true;
+                    let _ = self.cmd_tx.send(GuiCommand::SyncFast { giorno: "oggi".into(), params: self.active_params.clone() });
+                }
+            }
+        }
+
+        egui::TopBottomPanel::top("top_panel").show(ctx, |ui| self.render_top_bar(ui));
+        egui::CentralPanel::default().show(ctx, |ui| match self.active_tab {
+            ActiveTab::Races => {
+                let src = if self.show_selected_date_all { &self.races } else { &self.upcoming };
+                let filtered = self.apply_filters(src);
+                let (mut scope, mut disc, mut search) = (self.scope, self.discipline, self.search.clone());
+                let clicked = tab_races::render_races_tab(
+                    ui, &filtered, &self.active_params, &mut scope, &mut disc, &mut search,
+                    &mut self.only_recommended_bets, &mut self.show_selected_date_all,
+                    &mut self.selected_race_id, &self.selected_date,
+                );
+                self.scope = scope;
+                self.discipline = disc;
+                self.search = search;
+                if let Some((hid, hname)) = clicked {
+                    self.horse_modal = Some((hid.clone(), hname, Vec::new()));
+                    let _ = self.cmd_tx.send(GuiCommand::LoadHorseHistory { horse_id: hid, before_date: self.selected_date.clone() });
+                }
+            }
+            ActiveTab::Results => {
+                let filtered = self.apply_filters(&self.races);
+                tab_results::render_results_tab(ui, &filtered, self.evaluation.as_ref());
+            }
+            ActiveTab::Archive => {
+                let (action, stop) = tab_archive::render_archive_tab(
+                    ui, &self.archive_overview, &mut self.archive_from, &mut self.archive_to,
+                    &mut self.archive_force_zero, &mut self.archive_reset_armed,
+                    &self.wfo_config, &self.wfo_start_input, &self.today_date,
+                    self.busy, self.progress.as_ref(),
+                );
+                if stop { self.trigger_stop(); }
+                if let Some(cmd) = action { self.dispatch_cmd(cmd); }
+            }
+            ActiveTab::Wfo => {
+                let (action, stop) = tab_wfo::render_wfo_tab(
+                    ui, &mut self.wfo_config, &mut self.wfo_start_input,
+                    self.wfo_result.as_ref(), &self.wfo_history, &self.archive_overview,
+                    &self.active_params, &mut self.chart_mode, self.busy, &self.today_date,
+                    |u, res, mode| charts::render_wfo_charts(u, res, mode),
+                );
+                if stop { self.trigger_stop(); }
+                if let Some(cmd) = action { self.dispatch_cmd(cmd); }
+            }
+        });
+
+        if let Some((hid, hname, rows)) = self.horse_modal.clone() {
+            let mut open = true;
+            egui::Window::new(format!("Storico: {hname} ({hid})"))
+                .open(&mut open)
+                .default_width(680.0)
+                .show(ctx, |ui| {
+                    if rows.is_empty() {
+                        ui.label("Nessuna prestazione storica salvata per questa data.");
+                    } else {
+                        for p in rows.iter().take(15) {
+                            ui.label(format!(
+                                "{} | {} | Arr: {} | Dist: {}m | Quota: {}",
+                                p.perf_date.as_deref().unwrap_or("-"),
+                                p.track_name.as_deref().unwrap_or("-"),
+                                p.finish_raw.as_deref().unwrap_or("-"),
+                                p.distance_m.map(|d| d.to_string()).unwrap_or_else(|| "-".into()),
+                                p.tote_odds.map(|q| format!("{q:.2}")).unwrap_or_else(|| "-".into())
+                            ));
+                        }
+                    }
+                });
+            if !open { self.horse_modal = None; }
+        }
+
+        self.frames_rendered += 1;
+        if let Some(limit) = self.exit_after_frames {
+            if self.frames_rendered >= limit {
+                let _ = self.cmd_tx.send(GuiCommand::Shutdown);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+        ctx.request_repaint_after(StdDuration::from_millis(120));
+    }
+}
+
+/// Configura il tema scuro ad alta leggibilità della GUI.
+fn setup_visuals(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.window_fill = Color32::from_rgb(18, 22, 28);
+    visuals.panel_fill = Color32::from_rgb(22, 27, 34);
+    visuals.faint_bg_color = Color32::from_rgb(28, 34, 43);
+    visuals.extreme_bg_color = Color32::from_rgb(13, 17, 23);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(48, 56, 68));
+    ctx.set_visuals(visuals);
+}
+
+/// Entrypoint C-ABI della DLL `ippica_gui.dll` che apre la finestra nativa eframe.
+///
+/// # Safety
+/// `bridge_ptr` deve essere un puntatore valido allocato tramite `Box::into_raw(Box::new(GuiHostBridge))`.
+#[no_mangle]
+pub unsafe extern "C" fn ippica_gui_run(bridge_ptr: *mut c_void) -> i32 {
+    if bridge_ptr.is_null() {
+        return 1;
+    }
+    let bridge = unsafe { *Box::from_raw(bridge_ptr as *mut GuiHostBridge) };
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("SNAI Ippica Bot - Archivio Storico, WFO & Grafici")
+            .with_inner_size([1420.0, 900.0])
+            .with_min_inner_size([960.0, 620.0]),
+        ..Default::default()
+    };
+    let res = eframe::run_native(
+        "betting-ippica-bot",
+        options,
+        Box::new(move |cc| {
+            setup_visuals(&cc.egui_ctx);
+            Ok(Box::new(IppicaGuiApp::new(cc.egui_ctx.clone(), bridge)))
+        }),
+    );
+    if res.is_ok() { 0 } else { 2 }
+}

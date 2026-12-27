@@ -1,72 +1,39 @@
-# betting-ippica-bot
+# SNAI Ippica Bot (Architettura a `.dll`, Archivio 5 Anni & Walk-Forward Optimization)
 
-Software in **Rust** con **interfaccia grafica desktop (`eframe`/`egui`)** e modalità CLI per analizzare **tutte le corse della giornata (Italia + Estero, Trotto e Galoppo)** su **https://ippica.snai.it/**, archiviarle in un database **SQLite** locale (`ippica.db`), calcolare le **probabilità di vittoria e piazzamento** per ogni cavallo e **tenere aggiornati i risultati reali del giorno rispetto ai pronostici**.
+Applicazione desktop e CLI in Rust per raccogliere, archiviare e analizzare tutte le corse **Italia + Estero** di `https://ippica.snai.it/` con persistenza storica **fino a 5 anni indietro**, motore di **Walk-Forward Optimization (WFO)** e **grafici interattivi** di guadagni e indicatori tecnici di profittabilità.
 
-## Requisiti
+## Architettura Modulare a `.dll` (Zero Cross-References)
 
-- Rust / Cargo (`cargo build --release`)
-- Su Windows con toolchain MSVC (`x86_64-pc-windows-msvc`), se `link.exe` non è nel `PATH`, eseguire `cargo build --release` da *Developer PowerShell for VS* oppure dopo aver invocato `vcvars64.bat`
-- Connessione HTTPS verso `https://ippica.snai.it/` per lo scraping live (`gui`, `run`, `results`, `sync`)
+Il workspace segue una rigorosa architettura **hub-and-spoke**: nessuna DLL dipende da un'altra DLL e nessun modulo figlio importa moduli fratelli (`use crate::` / `use super::`). Ogni file sorgente è mantenuto compatto (~150–320 righe) con commenti doc (`///`) in italiano su ogni funzione.
 
-## Utilizzo
+- **`crates/ippica-contracts`** (`rlib`): tipi di dominio passivi, helper matematici/testuali puri e protocollo C-ABI JSON (`FfiBuffer`, `BackendDllApi`, `GuiHostBridge`).
+- **`ippica_http.dll`** (`crates/ippica-http`): client HTTP concorrente (`reqwest` + `tokio`) con cookie store, semaforo, delay e retry con backoff.
+- **`ippica_parser.dll`** (`crates/ippica-parser`): parser HTML di `/partenti`, `/risultati`, `/risultati/{YYYY-MM-DD}`, `/prestazioni/` e `/statistiche/`.
+- **`ippica_storage.dll`** (`crates/ippica-storage`): database SQLite (11 tabelle, migrazioni retrocompatibili, reset totale, archivio incrementale 5 anni, run WFO, configurazioni modello).
+- **`ippica_quant.dll`** (`crates/ippica-quant`): modello probabilistico parametrizzato, valutazione post-corsa, feature Point-In-Time (anti-leakage), Walk-Forward Optimization e indicatori tecnici di profittabilità.
+- **`ippica_gui.dll`** (`crates/ippica-gui`): interfaccia grafica nativa `eframe/egui` con 4 schede e grafici interattivi (`egui::Painter`).
+- **`betting-ippica-bot.exe`** (`src/`): host sottile che carica dinamicamente le 5 `.dll` via `libloading` e orchestra CLI e GUI.
 
-### Interfaccia Grafica Desktop (predefinita)
-
-Avviando l'eseguibile **senza argomenti** (o con `gui`) si apre la dashboard desktop:
-
-```powershell
-.\target\release\betting-ippica-bot.exe
-# oppure esplicitamente:
-.\target\release\betting-ippica-bot.exe gui --auto-refresh-mins 3
-```
-
-Funzionalità principali della GUI:
-- **Tutte le riunioni Italia + Estero** di default (con filtri rapidi per ambito, disciplina, stato e ricerca per ippodromo/cavallo).
-- **Auto-aggiornamento live dei risultati e delle quote** configurabile (default ogni 3 minuti) tramite pulsante `Aggiorna Risultati & Quote` (~5–8 secondi per tutto il mondo).
-- **Sincronizzazione profonda in streaming** (`Sincronizza Tutto (IT + EST)`) con priorità alle corse ancora da disputare e cache giornaliera in SQLite.
-- **3 schede dedicate**:
-  1. **Corse & Pronostici**: albero riunioni/corse, banner esito reale e quote pagate (`V.`, `P.`, `Acc.`, `T.`), tabella con barre di probabilità, dettaglio storico cliccando su ogni cavallo.
-  2. **Risultati vs Pronostici**: scorecard per segmento (`Totale`, `Italia`, `Estero`, `Trotto`, `Galoppo`) con Top-1%, Top-3%, Top-1 Piazzato%, Brier Score e ROI €1 flat + tabella completa di tutte le corse concluse.
-  3. **Top Favoriti & Value Picks**: migliori favoriti e segnali *value edge* con esito reale aggiornato live.
-- **Slider Peso Mercato** (`0%..100%`) e pulsanti di **export CSV / JSON** diretti.
-
-### Comandi CLI
+## Compilazione (Windows MSVC)
 
 ```powershell
-# Analisi completa Italia + Estero di oggi con stampa probabilità e confronto risultati
-.\target\release\betting-ippica-bot.exe run
-
-# Aggiornamento rapido (~5-8s) di quote, ritiri e risultati reali vs pronostici
-.\target\release\betting-ippica-bot.exe results
-
-# Filtri opzionali (ambito, disciplina, ippodromo, solo statistiche, export)
-.\target\release\betting-ippica-bot.exe run --scope italia --export-csv corse.csv --export-json corse.json
-.\target\release\betting-ippica-bot.exe run --ippodromo Hereford
-.\target\release\betting-ippica-bot.exe report --pure-stats
-
-# Stato del database SQLite e validazione post-corsa
-.\target\release\betting-ippica-bot.exe stats
+cmd /c 'call "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && cargo build --release'
 ```
 
-## Database SQLite (`ippica.db`)
+In `target\release\` vengono prodotti `betting-ippica-bot.exe` insieme a tutte e 5 le librerie:
+`ippica_http.dll`, `ippica_parser.dll`, `ippica_storage.dll`, `ippica_quant.dll`, `ippica_gui.dll`.
 
-Lo schema SQLite (modalità WAL, con migrazione automatica retrocompatibile) comprende 8 tabelle:
+## Avvio GUI e Comandi CLI
 
-1. `meetings`: riunioni giornaliere italiane ed estere.
-2. `races`: singole corse, metadati e **risultati/quote ufficiali** (`has_result`, `win_payout_eur`, `place_payouts_text`, `exacta_payout_eur`, `trio_payout_eur`, `result_url`, `result_updated_at`).
-3. `horses`: anagrafica, genealogia, record `1600m`/`2000m`, rating e totali carriera.
-4. `race_entries`: iscrizione del cavallo, quote pre-corsa ed **esito reale** (`actual_finish`, `actual_finish_pos`, `actual_time_or_margin`, `actual_tote_odds`, `actual_place_payout_eur`).
-5. `horse_stat_breakdowns`: tabelle riassuntive per categoria/periodo/terreno/distanza.
-6. `horse_performances`: storico corse disputate (filtrato rigorosamente per data `< meeting_date`: **zero data leakage**).
-7. `person_stats`: statistiche ultimi 12 mesi di driver, fantini e allenatori.
-8. `race_predictions`: probabilità, quote fair, edge, rank e z-score dei 4 fattori.
-
-## Modello Probabilistico
-
-- **Zero data leakage**: le prestazioni con data `>=` alla data della corsa e le quote al totalizzatore post-corsa (`actual_tote_odds`) sono sempre escluse dal calcolo delle probabilità.
-- **4 fattori standardizzati (z-score)** con smorzamento *Empirical Bayes*: Forma recente (`0.30`), Velocità/Classe (`0.28`), Attitudine (`0.20`), Connessioni (`0.22`).
-- **Softmax Plackett-Luce** ($\tau = 1.15$) + **fusione log-lineare** con le quote SNAI de-viggate (`--market-weight`, default `0.30`).
-- **Formula esatta di Harville** per la probabilità di piazzamento (`top 1 / 2 / 3`).
-- **Value Edge**: $(P_i^{\text{stat}} \cdot Q_i^{\text{SNAI}} - 1) \times 100$.
-
-> **Nota**: questo software ha finalità puramente analitiche, statistiche e di studio.
+- **GUI (predefinito):** `.\target\release\betting-ippica-bot.exe`
+  - **Corse & Pronostici**: tutte le corse Italia + Estero, quote, probabilità Win/Place e edge %.
+  - **Risultati vs Pronostici**: confronto live tra favoriti e vincitori ufficiali + Value Picks.
+  - **Archivio 5 Anni**: barra di avanzamento, sync incrementale, riscarica da zero, pausa e **Reset Database da Zero** con doppia conferma.
+  - **Walk-Forward & Grafici**: iperparametri modificabili (`Finestra Backtest`, `Finestra Previsione`, `Stake €`), **Equity Curve €** interattiva con High-Water Mark, grafico commutabile **Underwater Drawdown € / P&L per Fold €**, 10 KPI tecnici (Profitto, ROI, Profit Factor, Sharpe, Sortino, Max Drawdown, Calmar, Win Rate, Expectancy, Brier/Log-Loss) e applicazione diretta dei pesi ottimali alla giornata odierna.
+- **Sync rapido live oggi:** `.\target\release\betting-ippica-bot.exe results`
+- **Sync completo oggi:** `.\target\release\betting-ippica-bot.exe run --giorno oggi`
+- **Sync archivio storico (default 5 anni):** `.\target\release\betting-ippica-bot.exe archive --years 5`
+  - Intervallo breve: `archive --days 8` oppure `archive --from 2021-12-27 --to 2021-12-27`
+  - Reset e riscarica da zero: `archive --years 5 --reset`
+- **Walk-Forward Optimization:** `.\target\release\betting-ippica-bot.exe wfo --backtest-days 90 --prediction-days 30 --stake 10 --apply`
+- **Statistiche DB / Report offline / Reset:** `stats`, `report --date YYYY-MM-DD`, `reset`.

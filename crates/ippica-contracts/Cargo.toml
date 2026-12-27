@@ -1,0 +1,12 @@
+[package]
+name = "ippica-contracts"
+version.workspace = true
+edition.workspace = true
+description = "Contratti passivi, tipi condivisi, helper puri e protocollo C-ABI tra le DLL"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+chrono = { version = "0.4", features = ["serde"] }
+anyhow = "1"

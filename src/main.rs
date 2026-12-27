@@ -1,141 +1,200 @@
-mod cli;
-mod client;
-mod db;
-mod display;
-mod evaluation;
-mod gui;
-mod models;
-mod parser;
-mod pipeline;
-mod probability;
+//! Entrypoint host sincrono di `betting-ippica-bot.exe`: carica le DLL e coordina CLI e GUI.
 
-use anyhow::{bail, Result};
-use chrono::Utc;
+mod cli;
+mod cli_display;
+mod dll_loader;
+mod gui_host;
+mod orchestrator;
+
+use anyhow::Result;
+use chrono::Local;
 use clap::Parser;
-use cli::{Cli, Commands, GiornoArg, GuiArgs};
-use db::Database;
-use tracing::info;
+use cli::{Cli, Commands, GuiArgs};
+use ippica_contracts::{BackendDllApi, DbFilter, GuiCommand, GuiEvent, GuiLaunchConfig, WfoConfig};
+use serde_json::json;
+use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let filter_env =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+/// Inizializza il logging, carica le 4 DLL backend e avvia il sottocomando richiesto.
+fn main() -> Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(filter_env)
-        .with_writer(std::io::stderr)
-        .with_target(false)
+        .with_env_filter(EnvFilter::from_default_env())
         .init();
 
     let cli = Cli::parse();
-    let command = cli.command.unwrap_or(Commands::Gui(GuiArgs::default()));
+    let api: Arc<dyn BackendDllApi> = Arc::new(dll_loader::LoadedBackends::load_and_open(&cli.db)?);
+    let today = Local::now().format("%Y-%m-%d").to_string();
 
-    match command {
-        Commands::Gui(gui_args) => {
-            // Inizializza/migra lo schema prima dell'avvio GUI
-            {
-                let _ = Database::open(&cli.db)?;
-            }
-            gui::run_gui(cli.db, gui_args)?;
-        }
-        Commands::Run(args) => {
-            let mut database = Database::open(&cli.db)?;
-            let w_mkt = args.model.effective_market_weight();
-            let date = pipeline::sync_day(
-                &mut database,
-                &args.scrape,
-                &args.filter,
-                w_mkt,
-                None,
-                None,
-            )
-            .await?;
-            let predictions =
-                pipeline::compute_and_store_predictions(&mut database, &date, &args.filter, w_mkt)?;
-            display::print_predictions(&predictions);
+    let cmd = cli.command.unwrap_or(Commands::Gui(GuiArgs {
+        auto_refresh_mins: 3,
+        no_initial_sync: false,
+        exit_after_frames: None,
+        tab: None,
+    }));
 
-            if let Some(ref csv_path) = args.model.export_csv {
-                display::export_csv(&predictions, csv_path)?;
-                info!(path = %csv_path.display(), "Esportazione CSV completata");
-            }
-            if let Some(ref json_path) = args.model.export_json {
-                display::export_json(&predictions, json_path)?;
-                info!(path = %json_path.display(), "Esportazione JSON completata");
-            }
+    match cmd {
+        Commands::Gui(g) => {
+            let api_bg = Arc::clone(&api);
+            let today_bg = today.clone();
+            let bridge = gui_host::spawn_gui_bridge(
+                GuiLaunchConfig {
+                    auto_refresh_mins: g.auto_refresh_mins,
+                    no_initial_sync: g.no_initial_sync,
+                    exit_after_frames: g.exit_after_frames,
+                    today_date: today,
+                    initial_tab: g.tab,
+                },
+                move |command, stop_flag, evt_tx| {
+                    let send_prog = |p| { let _ = evt_tx.send(GuiEvent::Progress(p)); };
+                    let send_ov = |ov| { let _ = evt_tx.send(GuiEvent::ArchiveOverview(ov)); };
+                    let res: Result<()> = (|| match command {
+                        GuiCommand::LoadDate { date, params } => {
+                            let (dates, races, evaluation) = orchestrator::load_date_predictions(api_bg.as_ref(), &date, &DbFilter::default(), &params)?;
+                            let upcoming = orchestrator::load_upcoming_predictions(api_bg.as_ref(), &today_bg, &DbFilter::default(), &params)?;
+                            let _ = evt_tx.send(GuiEvent::DataLoaded { date, dates, races, upcoming, evaluation, active_params: params });
+                            let (history, latest, active_params) = orchestrator::load_wfo_state(api_bg.as_ref());
+                            let _ = evt_tx.send(GuiEvent::WfoHistoryLoaded { history, latest, active_params });
+                            Ok(())
+                        }
+                        GuiCommand::SyncFast { params, .. } => {
+                            let (d, msg) = orchestrator::sync_results_fast(api_bg.as_ref(), 10, 40, &send_prog)?;
+                            let (dates, races, evaluation) = orchestrator::load_date_predictions(api_bg.as_ref(), &d, &DbFilter::default(), &params)?;
+                            let upcoming = orchestrator::load_upcoming_predictions(api_bg.as_ref(), &today_bg, &DbFilter::default(), &params)?;
+                            let _ = evt_tx.send(GuiEvent::SyncFinished { date: d, dates, races, upcoming, evaluation, message: msg, timestamp: Local::now().format("%H:%M:%S").to_string() });
+                            Ok(())
+                        }
+                        GuiCommand::SyncFull { giorno, params } => {
+                            let (d, msg) = orchestrator::sync_live_day(api_bg.as_ref(), &giorno, false, false, 10, 40, &send_prog)?;
+                            let (dates, races, evaluation) = orchestrator::load_date_predictions(api_bg.as_ref(), &d, &DbFilter::default(), &params)?;
+                            let upcoming = orchestrator::load_upcoming_predictions(api_bg.as_ref(), &today_bg, &DbFilter::default(), &params)?;
+                            let _ = evt_tx.send(GuiEvent::SyncFinished { date: d, dates, races, upcoming, evaluation, message: msg, timestamp: Local::now().format("%H:%M:%S").to_string() });
+                            Ok(())
+                        }
+                        GuiCommand::SyncArchive { from_date, to_date, force_from_zero, concurrency } => {
+                            let (overview, message) = orchestrator::sync_archive_range(
+                                api_bg.as_ref(), &from_date, &to_date,
+                                force_from_zero, concurrency, stop_flag.as_ref(), &send_ov, &send_prog,
+                            )?;
+                            let _ = evt_tx.send(GuiEvent::ArchiveFinished { overview, message });
+                            Ok(())
+                        }
+                        GuiCommand::ResetDatabase { from_date, to_date } => {
+                            api_bg.storage_call("reset_database", json!({}))?;
+                            let overview = api_bg.storage_archive_overview(&from_date, &to_date)?;
+                            let _ = evt_tx.send(GuiEvent::DatabaseReset { overview, message: "Database azzerato completamente.".into() });
+                            Ok(())
+                        }
+                        GuiCommand::RefreshArchiveOverview { from_date, to_date } => {
+                            let ov = api_bg.storage_archive_overview(&from_date, &to_date)?;
+                            let _ = evt_tx.send(GuiEvent::ArchiveOverview(ov));
+                            Ok(())
+                        }
+                        GuiCommand::RunWfo { config } => {
+                            let (result, history) = orchestrator::run_wfo_and_persist(api_bg.as_ref(), &config, false)?;
+                            let _ = evt_tx.send(GuiEvent::WfoFinished { result, history });
+                            Ok(())
+                        }
+                        GuiCommand::ApplyParamsToToday { params, date } => {
+                            orchestrator::save_active_params(api_bg.as_ref(), &params)?;
+                            let (dates, races, evaluation) = orchestrator::load_date_predictions(api_bg.as_ref(), &date, &DbFilter::default(), &params)?;
+                            let upcoming = orchestrator::load_upcoming_predictions(api_bg.as_ref(), &today_bg, &DbFilter::default(), &params)?;
+                            let _ = evt_tx.send(GuiEvent::DataLoaded { date, dates, races, upcoming, evaluation, active_params: params });
+                            Ok(())
+                        }
+                        GuiCommand::LoadHorseHistory { horse_id, before_date } => {
+                            let v = api_bg.storage_call("load_horse_recent_performances", json!({ "horse_id": horse_id, "before_date": before_date, "limit": 20 }))?;
+                            let rows = serde_json::from_value(v)?;
+                            let _ = evt_tx.send(GuiEvent::HorseHistory { horse_id, rows });
+                            Ok(())
+                        }
+                        GuiCommand::Shutdown => Ok(()),
+                    })();
+                    if let Err(e) = res {
+                        let _ = evt_tx.send(GuiEvent::Error(format!("{e:#}")));
+                    }
+                },
+            );
+            dll_loader::launch_gui_dll(bridge)?;
         }
-        Commands::Results(args) => {
-            let mut database = Database::open(&cli.db)?;
-            let w_mkt = args.model.effective_market_weight();
-            let (date, _) = pipeline::sync_results_and_odds_fast(
-                &mut database,
-                GiornoArg::Oggi,
-                args.concurrency,
-                args.delay_ms,
-                &args.filter,
-                w_mkt,
-                None,
-                None,
-            )
-            .await?;
-            let predictions =
-                pipeline::compute_and_store_predictions(&mut database, &date, &args.filter, w_mkt)?;
-            display::print_results_vs_predictions(&predictions);
-
-            if let Some(ref csv_path) = args.model.export_csv {
-                display::export_csv(&predictions, csv_path)?;
-                info!(path = %csv_path.display(), "Esportazione CSV completata");
-            }
-            if let Some(ref json_path) = args.model.export_json {
-                display::export_json(&predictions, json_path)?;
-                info!(path = %json_path.display(), "Esportazione JSON completata");
-            }
+        Commands::Run(a) => {
+            let prog = |p: ippica_contracts::SyncProgress| println!("[{}] {}/{} - {}", p.stage, p.done, p.total, p.message);
+            let (date, msg) = orchestrator::sync_live_day(api.as_ref(), &a.giorno, a.quick, a.refresh, a.concurrency, a.delay_ms, &prog)?;
+            println!("{msg}");
+            let params = orchestrator::load_active_params(api.as_ref());
+            let filter = DbFilter { scope: a.scope.to_scope(), discipline: a.disciplina.to_disc(), track_query: None };
+            let (_, races, eval) = orchestrator::load_date_predictions(api.as_ref(), &date, &filter, &params)?;
+            cli_display::print_races_summary(&races, &eval);
+            if let Some(p) = a.export_csv { cli_display::export_csv(&p, &races)?; }
+            if let Some(p) = a.export_json { cli_display::export_json(&p, &races)?; }
         }
-        Commands::Sync(args) => {
-            let mut database = Database::open(&cli.db)?;
-            let date = pipeline::sync_day(
-                &mut database,
-                &args.scrape,
-                &args.filter,
-                0.30,
-                None,
-                None,
-            )
-            .await?;
-            let summary = database.stats_summary()?;
-            info!(date = %date, "Sincronizzazione completata");
-            display::print_db_stats(&summary, &cli.db);
+        Commands::Results(a) => {
+            let prog = |p: ippica_contracts::SyncProgress| println!("[{}] {}/{} - {}", p.stage, p.done, p.total, p.message);
+            let (date, msg) = orchestrator::sync_results_fast(api.as_ref(), a.concurrency, a.delay_ms, &prog)?;
+            println!("{msg}");
+            let params = orchestrator::load_active_params(api.as_ref());
+            let filter = DbFilter { scope: a.scope.to_scope(), discipline: a.disciplina.to_disc(), track_query: None };
+            let (_, races, eval) = orchestrator::load_date_predictions(api.as_ref(), &date, &filter, &params)?;
+            cli_display::print_races_summary(&races, &eval);
         }
-        Commands::Report(args) => {
-            let mut database = Database::open(&cli.db)?;
-            let date = match args.date {
-                Some(d) => d,
-                None => database
-                    .latest_race_date()?
-                    .unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string()),
+        Commands::Archive(a) => {
+            if a.reset {
+                api.storage_call("reset_database", json!({}))?;
+                println!("Database azzerato prima della sincronizzazione archivio.");
+            }
+            let today_d = Local::now().date_naive();
+            let to_str = a.to.clone().unwrap_or_else(|| today_d.format("%Y-%m-%d").to_string());
+            let from_str = if let Some(f) = a.from.clone() {
+                f
+            } else if let Some(d) = a.days {
+                (today_d - chrono::Duration::days(d.saturating_sub(1) as i64)).format("%Y-%m-%d").to_string()
+            } else {
+                ippica_contracts::subtract_years(today_d, a.years.max(1)).format("%Y-%m-%d").to_string()
             };
-            let w_mkt = args.model.effective_market_weight();
-            let predictions =
-                pipeline::compute_and_store_predictions(&mut database, &date, &args.filter, w_mkt)?;
-            if predictions.is_empty() {
-                bail!("Nessuna corsa nel database per la data {date}. Esegui prima `run`, `results` o la GUI.");
-            }
-            display::print_predictions(&predictions);
-
-            if let Some(ref csv_path) = args.model.export_csv {
-                display::export_csv(&predictions, csv_path)?;
-                info!(path = %csv_path.display(), "Esportazione CSV completata");
-            }
-            if let Some(ref json_path) = args.model.export_json {
-                display::export_json(&predictions, json_path)?;
-                info!(path = %json_path.display(), "Esportazione JSON completata");
-            }
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            let prog = |p: ippica_contracts::SyncProgress| println!("[{}] {}/{} - {}", p.stage, p.done, p.total, p.message);
+            let noop_ov = |_ov: ippica_contracts::ArchiveOverview| {};
+            let (ov, msg) = orchestrator::sync_archive_range(
+                api.as_ref(), &from_str, &to_str, a.reset, a.concurrency, &stop, &noop_ov, &prog,
+            )?;
+            println!("{msg}");
+            println!("Copertura archivio: {}/{} giorni | Corse: {} ({} concluse) | Quote: {}", ov.synced_days, ov.target_days, ov.total_races, ov.completed_races, ov.runners_with_odds);
+        }
+        Commands::Wfo(a) => {
+            let cfg = WfoConfig {
+                backtest_window_days: a.backtest_days,
+                prediction_window_days: a.prediction_days,
+                stake_eur: a.stake,
+                today_date: today,
+                scope: a.scope.to_scope(),
+                discipline: a.disciplina.to_disc(),
+                use_tote_odds_if_missing: true,
+                only_value_bets: a.only_value_bets,
+                start_date: a.start_date,
+            };
+            let (res, _) = orchestrator::run_wfo_and_persist(api.as_ref(), &cfg, a.apply)?;
+            cli_display::print_wfo_report(&res);
+            if a.apply { println!("Parametri ottimali della finestra odierna applicati e salvati."); }
+        }
+        Commands::Report(a) => {
+            let date = match a.date {
+                Some(d) => d,
+                None => api.storage_call("latest_race_date", json!({}))?.as_str().map(str::to_string).unwrap_or(today),
+            };
+            let params = orchestrator::load_active_params(api.as_ref());
+            let filter = DbFilter { scope: a.scope.to_scope(), discipline: a.disciplina.to_disc(), track_query: a.ippodromo };
+            let (_, races, eval) = orchestrator::load_date_predictions(api.as_ref(), &date, &filter, &params)?;
+            cli_display::print_races_summary(&races, &eval);
+            if let Some(p) = a.export_csv { cli_display::export_csv(&p, &races)?; }
+            if let Some(p) = a.export_json { cli_display::export_json(&p, &races)?; }
         }
         Commands::Stats => {
-            let database = Database::open(&cli.db)?;
-            let summary = database.stats_summary()?;
-            display::print_db_stats(&summary, &cli.db);
+            let s = api.storage_stats_summary()?;
+            cli_display::print_db_stats(&s);
+        }
+        Commands::Reset => {
+            api.storage_call("reset_database", json!({}))?;
+            println!("Database SQLite azzerato completamente.");
         }
     }
-
     Ok(())
 }

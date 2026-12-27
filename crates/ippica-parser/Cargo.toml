@@ -1,0 +1,16 @@
+[package]
+name = "ippica-parser"
+version.workspace = true
+edition.workspace = true
+description = "DLL pura per il parsing HTML di partenti, risultati, prestazioni e statistiche SNAI"
+
+[lib]
+name = "ippica_parser"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ippica-contracts = { path = "../ippica-contracts" }
+scraper = "0.22"
+regex = "1"
+url = "2"
+anyhow = "1"
