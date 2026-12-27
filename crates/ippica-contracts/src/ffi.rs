@@ -9,6 +9,7 @@ use crate::domain::{
     PastPerformanceRow, PersonStatsBundle, RaceContext, RaceDetail,
 };
 use crate::prediction::{EvaluationSummary, ModelParams, RacePrediction};
+use crate::real_bets::{NewRealBet, RealBetPerformanceSummary, RealBetStatus};
 use anyhow::{anyhow, Result};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -202,6 +203,19 @@ pub enum GuiCommand {
     LaunchSnaiAutobet {
         request: AutobetRequest,
     },
+    SaveRealBets {
+        bets: Vec<NewRealBet>,
+    },
+    UpdateRealBetStatus {
+        id: i64,
+        status: RealBetStatus,
+        payout_eur: Option<f64>,
+    },
+    DeleteRealBet {
+        id: i64,
+    },
+    SettleRealBets,
+    LoadRealBets,
     ResetWfo,
     ApplyParamsToToday {
         params: ModelParams,
@@ -252,6 +266,10 @@ pub enum GuiEvent {
     },
     AutobetFinished {
         outcome: AutobetOutcome,
+    },
+    RealBetsLoaded {
+        summary: RealBetPerformanceSummary,
+        message: Option<String>,
     },
     WfoReset {
         active_params: ModelParams,

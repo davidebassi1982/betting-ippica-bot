@@ -2,6 +2,7 @@
 
 mod archive_repo;
 mod read_live;
+mod real_bets_repo;
 mod schema;
 mod write_races;
 mod write_stats;
@@ -9,8 +10,9 @@ mod write_stats;
 use anyhow::{anyhow, bail, Result};
 use ippica_contracts::{
     free_ffi_buffer, pack_ffi_result, unpack_ffi_input, DbFilter, Discipline, FfiBuffer,
-    HorsePrestazioniBundle, MeetingSummary, ModelParams, ParsedRaceResult, PersonStatsBundle,
-    RaceDetail, RacePrediction, ScopeKind, WfoResult, WfoUiSettings,
+    HorsePrestazioniBundle, MeetingSummary, ModelParams, NewRealBet, ParsedRaceResult,
+    PersonStatsBundle, RaceDetail, RacePrediction, RealBetStatus, ScopeKind, WfoResult,
+    WfoUiSettings,
 };
 use rusqlite::Connection;
 use serde::Deserialize;
@@ -31,6 +33,12 @@ fn db_slot() -> &'static Mutex<Option<Connection>> {
     SLOT.get_or_init(|| Mutex::new(None))
 }
 
+/// Restituisce l'istanza singleton protetta da mutex della connessione SQLite indipendente per le puntate reali.
+fn real_bets_slot() -> &'static Mutex<Option<Connection>> {
+    static SLOT: OnceLock<Mutex<Option<Connection>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
 /// Esegue una chiusura sulla connessione SQLite corrente, segnalando errore se non aperta.
 fn with_conn<T>(f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
     let mut guard = db_slot()
@@ -39,6 +47,17 @@ fn with_conn<T>(f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
     let conn = guard
         .as_mut()
         .ok_or_else(|| anyhow!("Database SQLite non aperto"))?;
+    f(conn)
+}
+
+/// Esegue una chiusura sulla connessione SQLite indipendente `ippica_real_bets.db`.
+fn with_real_bets_conn<T>(f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+    let mut guard = real_bets_slot()
+        .lock()
+        .map_err(|_| anyhow!("Mutex SQLite puntate reali corrotto"))?;
+    let conn = guard
+        .as_mut()
+        .ok_or_else(|| anyhow!("Database puntate reali non aperto"))?;
     f(conn)
 }
 
@@ -53,13 +72,20 @@ fn req_str<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
 fn dispatch(op: &str, p: Value) -> Result<Value> {
     match op {
         "open" => {
-            let path = req_str(&p, "path")?;
-            let conn = schema::open_database(Path::new(path))?;
+            let path = Path::new(req_str(&p, "path")?);
+            let conn = schema::open_database(path)?;
+            let rb_path = path.with_file_name("ippica_real_bets.db");
+            let rb_conn = real_bets_repo::open_real_bets_db(&rb_path)?;
             let mut guard = db_slot()
                 .lock()
                 .map_err(|_| anyhow!("Mutex SQLite corrotto"))?;
             *guard = Some(conn);
-            Ok(json!({"opened": true}))
+            drop(guard);
+            let mut rb_guard = real_bets_slot()
+                .lock()
+                .map_err(|_| anyhow!("Mutex SQLite puntate reali corrotto"))?;
+            *rb_guard = Some(rb_conn);
+            Ok(json!({"opened": true, "real_bets_db": rb_path.to_string_lossy()}))
         }
         "reset_database" => with_conn(|c| {
             schema::reset_database(c)?;
@@ -89,6 +115,36 @@ fn dispatch(op: &str, p: Value) -> Result<Value> {
         "load_wfo_settings" => with_conn(|c| {
             Ok(serde_json::to_value(schema::load_wfo_settings(c)?)?)
         }),
+        "save_real_bets" => with_real_bets_conn(|rb| {
+            let bets: Vec<NewRealBet> = serde_json::from_value(p["bets"].clone())?;
+            let now = req_str(&p, "now_iso")?;
+            Ok(json!({"inserted": real_bets_repo::insert_real_bets(rb, &bets, now)?}))
+        }),
+        "list_real_bets" => with_real_bets_conn(|rb| {
+            Ok(serde_json::to_value(real_bets_repo::list_real_bets(rb)?)?)
+        }),
+        "update_real_bet_status" => with_real_bets_conn(|rb| {
+            let id = p["id"].as_i64().ok_or_else(|| anyhow!("id puntata mancante"))?;
+            let status: RealBetStatus = serde_json::from_value(p["status"].clone())?;
+            let payout = p.get("payout_eur").and_then(Value::as_f64);
+            let now = req_str(&p, "now_iso")?;
+            real_bets_repo::update_real_bet_status(rb, id, status, payout, now)?;
+            Ok(json!({"ok": true}))
+        }),
+        "delete_real_bet" => with_real_bets_conn(|rb| {
+            let id = p["id"].as_i64().ok_or_else(|| anyhow!("id puntata mancante"))?;
+            real_bets_repo::delete_real_bet(rb, id)?;
+            Ok(json!({"ok": true}))
+        }),
+        "settle_real_bets" => {
+            let now = req_str(&p, "now_iso")?;
+            let main_guard = db_slot().lock().map_err(|_| anyhow!("Mutex SQLite corrotto"))?;
+            let main_conn = main_guard.as_ref().ok_or_else(|| anyhow!("Database SQLite non aperto"))?;
+            let mut rb_guard = real_bets_slot().lock().map_err(|_| anyhow!("Mutex SQLite puntate reali corrotto"))?;
+            let rb_conn = rb_guard.as_mut().ok_or_else(|| anyhow!("Database puntate reali non aperto"))?;
+            let settled = real_bets_repo::settle_pending_from_main_db(main_conn, rb_conn, now)?;
+            Ok(json!({"settled": settled}))
+        }
         "upsert_meeting" => with_conn(|c| {
             let m: MeetingSummary = serde_json::from_value(p["meeting"].clone())?;
             let now = req_str(&p, "now_iso")?;

@@ -226,11 +226,34 @@ fn parse_runner(item: &ElementRef<'_>, base: &Url) -> Option<RunnerEntry> {
                 .filter(|s| !s.is_empty());
             (hid, hname, bio, Some(p_url))
         } else {
-            let fb_sel = Selector::parse("h5, strong, a.has-text-weight-bold, p.title").unwrap();
+            // Priorità al bottone cavallo reale `<a disabled class="button ... is-snai-2"><span>NOME</span></a>`
             let mut hname = item
-                .select(&fb_sel)
-                .map(|e| elem_text(&e))
-                .find(|s| !s.is_empty() && s.len() <= 64);
+                .select(&Selector::parse("a.button.is-snai-2").unwrap())
+                .next()
+                .and_then(|a| {
+                    a.select(&span_sel)
+                        .find(|s| !s.value().classes().any(|c| c == "tag"))
+                        .map(|s| elem_text(&s))
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| Some(elem_text(&a)).filter(|s| !s.is_empty()))
+                });
+            let is_person_el = |el: &ElementRef<'_>| -> bool {
+                el.select(&span_title_sel).any(|sp| {
+                    let tl = sp.value().attr("title").unwrap_or("").to_ascii_lowercase();
+                    tl.starts_with("fantino:")
+                        || tl.starts_with("driver:")
+                        || tl.starts_with("allenatore:")
+                        || tl.starts_with("proprietario:")
+                })
+            };
+            if hname.is_none() {
+                let fb_sel = Selector::parse("h5, a.has-text-weight-bold, p.title").unwrap();
+                hname = item
+                    .select(&fb_sel)
+                    .filter(|e| !is_person_el(e))
+                    .map(|e| elem_text(&e))
+                    .find(|s| !s.is_empty() && s.len() <= 64);
+            }
             if hname.is_none() {
                 hname = item
                     .select(&span_sel)
@@ -410,7 +433,7 @@ mod tests {
         assert!(races[0].runners[1].is_scratched);
     }
 
-    /// Verifica che i partenti galoppo esteri privi di link `/prestazioni/` vengano comunque acquisiti.
+    /// Verifica che i partenti galoppo esteri privi di link `/prestazioni/` estraggano il cavallo e non il fantino.
     #[test]
     fn test_parse_foreign_galoppo_runner_without_prestazioni_link() {
         let html = r#"<html><body>
@@ -419,10 +442,11 @@ mod tests {
             <h4 class="title is-5">GERALDTON OPENER <small>- Euro 15.000 - Metri 1200</small></h4>
           </div>
           <div class="list-group-item list-group-item-condensed">
-            <h4 class="title is-4">3</h4>
-            <strong>STAR DANCER</strong>
-            <span class="tag tag-peso">57,5</span>
-            <span class="tag tag-quota-fissa">4,50</span>
+            <h4 class="title is-4">1</h4>
+            <a disabled="disabled" class="button is-flex is-snai-2"><span>AUBURN</span></a>
+            <span class="tag tag-peso">58</span>
+            <span class="tag tag-quota-fissa">13,25 <small>(13,25)</small></span>
+            <strong><span title="fantino: Kyra Yuill">Kyra Yuill</span></strong>
           </div>
         </body></html>"#;
         let m = MeetingSummary {
@@ -434,10 +458,11 @@ mod tests {
         assert_eq!(races.len(), 1);
         assert_eq!(races[0].runners.len(), 1);
         let r = &races[0].runners[0];
-        assert_eq!(r.horse_name, "STAR DANCER");
-        assert_eq!(r.horse_id, "ext_star_dancer");
-        assert_eq!(r.saddle_number, Some(3));
-        assert_eq!(r.odds_current, Some(4.5));
+        assert_eq!(r.horse_name, "AUBURN");
+        assert_eq!(r.horse_id, "ext_auburn");
+        assert_eq!(r.driver_jockey_name.as_deref(), Some("Kyra Yuill"));
+        assert_eq!(r.saddle_number, Some(1));
+        assert_eq!(r.odds_current, Some(13.25));
         assert!(r.prestazioni_url.is_none());
     }
 }

@@ -4,8 +4,9 @@ use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, TableBuilder};
 use ippica_contracts::{
     country_from_track_code, AutobetRequest, AutobetSelection, Discipline, ModelParams,
-    RacePrediction,
+    NewRealBet, RacePrediction, RealBetRecord,
 };
+use std::collections::HashMap;
 
 /// Formatta la data ISO `YYYY-MM-DD` in forma compatta `DD/MM` per l'elenco corse.
 fn short_date(iso: &str) -> String {
@@ -25,6 +26,8 @@ pub fn render_races_tab(
     available_countries: &[String],
     active_params: &ModelParams,
     stake_eur: &mut f64,
+    real_drafts: &mut HashMap<(i64, String), (f64, f64)>,
+    saved_real_bets: &[RealBetRecord],
     busy: bool,
     selected_country: &mut Option<String>,
     discipline: &mut Option<Discipline>,
@@ -33,7 +36,7 @@ pub fn render_races_tab(
     show_selected_date_all: &mut bool,
     selected_race_id: &mut Option<i64>,
     selected_date: &str,
-) -> (Option<(String, String)>, Option<AutobetRequest>) {
+) -> (Option<(String, String)>, Option<AutobetRequest>, Option<Vec<NewRealBet>>) {
     let rec_counts: Vec<usize> = races
         .iter()
         .map(|r| r.predictions.iter().filter(|p| active_params.is_recommended_bet(p)).count())
@@ -41,6 +44,8 @@ pub fn render_races_tab(
     let total_rec_horses: usize = rec_counts.iter().sum();
     let total_rec_races: usize = rec_counts.iter().filter(|&&c| c > 0).count();
     let mut autobet_req: Option<AutobetRequest> = None;
+    let mut save_real_bets: Option<Vec<NewRealBet>> = None;
+    let pending_draft_count = real_drafts.values().filter(|(st, _)| *st > 0.0).count();
 
     ui.horizontal_wrapped(|ui| {
         ui.selectable_value(show_selected_date_all, false, "Presenti & Future");
@@ -120,6 +125,20 @@ pub fn render_races_tab(
                     stake_eur: stake_eur.max(1.0),
                 });
             }
+            if pending_draft_count > 0 {
+                ui.separator();
+                let save_txt = format!("Salva Puntate Reali ({pending_draft_count})");
+                if ui
+                    .add_enabled(!busy, egui::Button::new(RichText::new(save_txt).color(Color32::GOLD).strong()))
+                    .clicked()
+                {
+                    let batch = collect_draft_bets(races, real_drafts);
+                    if !batch.is_empty() {
+                        real_drafts.retain(|_, (st, _)| *st <= 0.0);
+                        save_real_bets = Some(batch);
+                    }
+                }
+            }
         });
     });
     ui.separator();
@@ -143,7 +162,7 @@ pub fn render_races_tab(
         } else {
             ui.label("Nessuna corsa soddisfa i criteri di puntata del modello. Disattiva \"Solo corse con puntate modello\" per vederle tutte.");
         }
-        return (None, autobet_req);
+        return (None, autobet_req, save_real_bets);
     }
 
     if !visible.iter().any(|r| Some(r.race_db_id) == *selected_race_id) {
@@ -325,8 +344,9 @@ pub fn render_races_tab(
             .column(Column::exact(60.0))
             .column(Column::exact(52.0))
             .column(Column::exact(64.0))
+            .column(Column::exact(140.0))
             .header(22.0, |mut h| {
-                for title in ["Rk", "N°", "Modello", "Cavallo", "P.Win", "P.Stat", "Quota", "Fair", "Edge", "Arr.", "SNAI"] {
+                for title in ["Rk", "N°", "Modello", "Cavallo", "P.Win", "P.Stat", "Quota", "Fair", "Edge", "Arr.", "SNAI", "Puntata Reale €"] {
                     h.col(|ui| { ui.strong(title); });
                 }
             })
@@ -394,9 +414,93 @@ pub fn render_races_tab(
                                 ui.label(RichText::new("-").color(Color32::DARK_GRAY));
                             }
                         });
+                        row.col(|ui| {
+                            if p.is_scratched {
+                                ui.label(RichText::new("-").color(Color32::DARK_GRAY));
+                                return;
+                            }
+                            let key = (race.race_db_id, p.horse_id.clone());
+                            let def_odds = p.odds_current.or(p.actual_tote_odds).unwrap_or(2.0).max(1.01);
+                            let entry = real_drafts.entry(key.clone()).or_insert((0.0, def_odds));
+                            let already_sum: f64 = saved_real_bets
+                                .iter()
+                                .filter(|b| b.race_db_id == Some(race.race_db_id) && b.horse_id == p.horse_id)
+                                .map(|b| b.stake_eur)
+                                .sum();
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::DragValue::new(&mut entry.0)
+                                        .range(0.0..=5000.0)
+                                        .speed(1.0)
+                                        .prefix("€"),
+                                );
+                                if entry.0 > 0.0 && ui.small_button("Salva").clicked() {
+                                    let bet = NewRealBet {
+                                        race_db_id: Some(race.race_db_id),
+                                        race_date: race.meeting_date.clone(),
+                                        track_code: race.track_code.clone(),
+                                        track_name: race.track_name.clone(),
+                                        country: country_from_track_code(&race.track_code, race.is_foreign).to_string(),
+                                        discipline: race.discipline,
+                                        race_number: race.race_number,
+                                        horse_id: p.horse_id.clone(),
+                                        horse_name: p.horse_name.clone(),
+                                        saddle_number: p.saddle_number,
+                                        model_prob_win: p.prob_win_final,
+                                        model_edge_pct: p.value_edge_pct,
+                                        odds_played: entry.1.max(1.01),
+                                        stake_eur: entry.0,
+                                        notes: String::new(),
+                                    };
+                                    entry.0 = 0.0;
+                                    save_real_bets = Some(vec![bet]);
+                                } else if already_sum > 0.0 {
+                                    ui.label(
+                                        RichText::new(format!("✓{already_sum:.0}€"))
+                                            .size(10.5)
+                                            .color(Color32::LIGHT_GREEN),
+                                    );
+                                }
+                            });
+                        });
                     });
                 }
             });
     }
-    (clicked_horse, autobet_req)
+    (clicked_horse, autobet_req, save_real_bets)
+}
+
+/// Converte tutte le bozze con importo `> 0` in record `NewRealBet` pronti per il salvataggio indipendente.
+fn collect_draft_bets(
+    races: &[&RacePrediction],
+    drafts: &HashMap<(i64, String), (f64, f64)>,
+) -> Vec<NewRealBet> {
+    let mut out = Vec::new();
+    for r in races {
+        let country = country_from_track_code(&r.track_code, r.is_foreign).to_string();
+        for p in &r.predictions {
+            if let Some(&(stake, odds)) = drafts.get(&(r.race_db_id, p.horse_id.clone())) {
+                if stake > 0.0 {
+                    out.push(NewRealBet {
+                        race_db_id: Some(r.race_db_id),
+                        race_date: r.meeting_date.clone(),
+                        track_code: r.track_code.clone(),
+                        track_name: r.track_name.clone(),
+                        country: country.clone(),
+                        discipline: r.discipline,
+                        race_number: r.race_number,
+                        horse_id: p.horse_id.clone(),
+                        horse_name: p.horse_name.clone(),
+                        saddle_number: p.saddle_number,
+                        model_prob_win: p.prob_win_final,
+                        model_edge_pct: p.value_edge_pct,
+                        odds_played: odds.max(1.01),
+                        stake_eur: stake,
+                        notes: String::new(),
+                    });
+                }
+            }
+        }
+    }
+    out
 }

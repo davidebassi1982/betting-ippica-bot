@@ -6,28 +6,83 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
-/// Esegue una richiesta HTTP/1.1 GET su `127.0.0.1:{port}{path}` restituendo il corpo della risposta.
+/// Esegue una richiesta HTTP/1.1 GET su `127.0.0.1:{port}{path}` rispettando `Content-Length` e `chunked`
+/// (Chrome DevTools mantiene il socket keep-alive anche con `Connection: close`).
 pub fn http_get_localhost(port: u16, path: &str) -> Result<String> {
-    let mut stream = TcpStream::connect(("127.0.0.1", port))
+    let stream = TcpStream::connect(("127.0.0.1", port))
         .with_context(|| format!("Connessione HTTP CDP fallita sulla porta {port}"))?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let mut reader = BufReader::new(stream);
     let req = format!(
         "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
     );
-    stream.write_all(req.as_bytes())?;
-    stream.flush()?;
-    let mut resp = Vec::new();
-    stream.read_to_end(&mut resp)?;
-    let text = String::from_utf8_lossy(&resp).into_owned();
-    let Some((head, body)) = text.split_once("\r\n\r\n") else {
-        bail!("Risposta HTTP CDP malformata da {path}");
-    };
-    if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
-        let first = head.lines().next().unwrap_or(head);
-        bail!("Endpoint CDP {path} ha risposto: {first}");
+    reader.get_mut().write_all(req.as_bytes())?;
+    reader.get_mut().flush()?;
+
+    let mut status_line = String::new();
+    if reader.read_line(&mut status_line)? == 0 {
+        bail!("Risposta HTTP CDP vuota da {path}");
     }
-    Ok(body.to_string())
+    if !status_line.starts_with("HTTP/1.1 200") && !status_line.starts_with("HTTP/1.0 200") {
+        bail!("Endpoint CDP {path} ha risposto: {}", status_line.trim());
+    }
+
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            bail!("Intestazioni HTTP CDP incomplete da {path}");
+        }
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            let vl = v.trim();
+            if kl == "content-length" {
+                content_length = vl.parse::<usize>().ok();
+            } else if kl == "transfer-encoding" && vl.to_ascii_lowercase().contains("chunked") {
+                is_chunked = true;
+            }
+        }
+    }
+
+    let body_bytes = if let Some(len) = content_length {
+        let mut buf = vec![0u8; len];
+        if len > 0 {
+            reader.read_exact(&mut buf)?;
+        }
+        buf
+    } else if is_chunked {
+        let mut out = Vec::new();
+        loop {
+            let mut size_line = String::new();
+            if reader.read_line(&mut size_line)? == 0 {
+                break;
+            }
+            let hex = size_line.trim().split(';').next().unwrap_or("").trim();
+            let chunk_len = usize::from_str_radix(hex, 16)
+                .with_context(|| format!("Dimensione chunk HTTP non valida: {hex}"))?;
+            if chunk_len == 0 {
+                let mut trailing = String::new();
+                let _ = reader.read_line(&mut trailing);
+                break;
+            }
+            let mut chunk = vec![0u8; chunk_len];
+            reader.read_exact(&mut chunk)?;
+            out.extend_from_slice(&chunk);
+            let mut crlf = [0u8; 2];
+            let _ = reader.read_exact(&mut crlf);
+        }
+        out
+    } else {
+        let mut buf = Vec::new();
+        let _ = reader.read_to_end(&mut buf);
+        buf
+    };
+    Ok(String::from_utf8_lossy(&body_bytes).into_owned())
 }
 
 /// Calcola il digest SHA-1 (RFC 3174) di una slice di byte senza dipendenze esterne.
@@ -177,11 +232,24 @@ fn read_server_frame(reader: &mut BufReader<TcpStream>) -> Result<(bool, u8, Vec
     Ok((fin, opcode, payload))
 }
 
-/// Client sincrono Chrome DevTools Protocol su socket TCP locale con tracciamento sessioni iframe.
+/// Metadati di un execution context JavaScript segnalato da `Runtime.executionContextCreated`.
+#[derive(Debug, Clone)]
+pub struct ExecutionContextInfo {
+    pub session_id: String,
+    pub context_id: i64,
+    pub frame_id: String,
+    pub origin: String,
+    pub is_default: bool,
+}
+
+/// Client sincrono Chrome DevTools Protocol su socket TCP locale con tracciamento sessioni iframe e contesti JS.
 pub struct CdpClient {
     reader: BufReader<TcpStream>,
     next_id: u64,
-    attached_sessions: Vec<(String, String, String)>,
+    /// Elementi `(session_id, target_id, target_type, url)`.
+    attached_sessions: Vec<(String, String, String, String)>,
+    /// Contesti JS osservati tramite eventi `Runtime.executionContextCreated` (frame same-site inclusi).
+    execution_contexts: Vec<ExecutionContextInfo>,
 }
 
 impl CdpClient {
@@ -224,33 +292,104 @@ impl CdpClient {
         if !accept_ok {
             bail!("Header Sec-WebSocket-Accept non valido nella risposta CDP");
         }
-        Ok(Self { reader, next_id: 1, attached_sessions: Vec::new() })
+        Ok(Self {
+            reader,
+            next_id: 1,
+            attached_sessions: Vec::new(),
+            execution_contexts: Vec::new(),
+        })
     }
 
-    /// Registra un eventuale evento CDP `Target.attachedToTarget` nella cache delle sessioni collegate.
+    /// Registra eventi CDP di ciclo di vita target/iframe e di creazione/rimozione degli execution context JS.
     fn record_event(&mut self, val: &Value) {
-        if val.get("method").and_then(Value::as_str) != Some("Target.attachedToTarget") {
-            return;
-        }
+        let method = val.get("method").and_then(Value::as_str).unwrap_or("");
+        let top_sid = val.get("sessionId").and_then(Value::as_str).unwrap_or("");
         let Some(params) = val.get("params") else { return };
-        let Some(sid) = params.get("sessionId").and_then(Value::as_str) else { return };
         let info = params.get("targetInfo");
-        let ttype = info.and_then(|i| i.get("type")).and_then(Value::as_str).unwrap_or("");
-        let url = info.and_then(|i| i.get("url")).and_then(Value::as_str).unwrap_or("");
-        if let Some(existing) = self.attached_sessions.iter_mut().find(|x| x.0 == sid) {
-            existing.1 = ttype.to_string();
-            existing.2 = url.to_string();
-        } else {
-            self.attached_sessions.push((sid.to_string(), ttype.to_string(), url.to_string()));
+        if method == "Target.attachedToTarget" {
+            let Some(sid) = params.get("sessionId").and_then(Value::as_str) else { return };
+            let tid = info.and_then(|i| i.get("targetId")).and_then(Value::as_str).unwrap_or("");
+            let ttype = info.and_then(|i| i.get("type")).and_then(Value::as_str).unwrap_or("");
+            let url = info.and_then(|i| i.get("url")).and_then(Value::as_str).unwrap_or("");
+            if let Some(existing) = self.attached_sessions.iter_mut().find(|x| x.0 == sid) {
+                existing.1 = tid.to_string();
+                existing.2 = ttype.to_string();
+                existing.3 = url.to_string();
+            } else {
+                self.attached_sessions.push((sid.to_string(), tid.to_string(), ttype.to_string(), url.to_string()));
+            }
+        } else if method == "Target.targetInfoChanged" {
+            let Some(tid) = info.and_then(|i| i.get("targetId")).and_then(Value::as_str) else { return };
+            let url = info.and_then(|i| i.get("url")).and_then(Value::as_str).unwrap_or("");
+            if let Some(existing) = self.attached_sessions.iter_mut().find(|x| x.1 == tid) {
+                existing.3 = url.to_string();
+            }
+        } else if method == "Runtime.executionContextCreated" {
+            let Some(ctx) = params.get("context") else { return };
+            let Some(context_id) = ctx.get("id").and_then(Value::as_i64) else { return };
+            let origin = ctx.get("origin").and_then(Value::as_str).unwrap_or("").to_string();
+            let aux = ctx.get("auxData");
+            let frame_id = aux.and_then(|a| a.get("frameId")).and_then(Value::as_str).unwrap_or("").to_string();
+            let is_default = aux.and_then(|a| a.get("isDefault")).and_then(Value::as_bool).unwrap_or(false);
+            if let Some(existing) = self
+                .execution_contexts
+                .iter_mut()
+                .find(|c| c.session_id == top_sid && c.context_id == context_id)
+            {
+                existing.frame_id = frame_id;
+                existing.origin = origin;
+                existing.is_default = is_default;
+            } else {
+                self.execution_contexts.push(ExecutionContextInfo {
+                    session_id: top_sid.to_string(),
+                    context_id,
+                    frame_id,
+                    origin,
+                    is_default,
+                });
+            }
+        } else if method == "Runtime.executionContextDestroyed" {
+            if let Some(cid) = params.get("executionContextId").and_then(Value::as_i64) {
+                self.execution_contexts
+                    .retain(|c| !(c.session_id == top_sid && c.context_id == cid));
+            }
+        } else if method == "Runtime.executionContextsCleared" {
+            self.execution_contexts.retain(|c| c.session_id != top_sid);
         }
     }
 
-    /// Restituisce il `sessionId` della prima sessione collegata il cui URL contiene `url_substr`.
+    /// Restituisce `(session_id, context_id)` dell'execution context JS corrispondente a `origin_substr` o `frame_id`.
+    /// Dà priorità ai contesti principali (`is_default == true`).
+    pub fn find_execution_context(&self, origin_substr: &str, frame_id: Option<&str>) -> Option<(String, i64)> {
+        let matches = |c: &&ExecutionContextInfo| -> bool {
+            c.origin.contains(origin_substr)
+                || frame_id.map(|fid| !fid.is_empty() && c.frame_id == fid).unwrap_or(false)
+        };
+        self.execution_contexts
+            .iter()
+            .filter(|c| c.is_default)
+            .find(matches)
+            .or_else(|| self.execution_contexts.iter().find(matches))
+            .map(|c| (c.session_id.clone(), c.context_id))
+    }
+
+    /// Restituisce il `sessionId` del primo target `iframe`/`page` il cui URL contiene `url_substr`
+    /// (escludendo rigorosamente `service_worker` e `worker` che non hanno `document`).
     pub fn find_attached_session(&self, url_substr: &str) -> Option<String> {
         self.attached_sessions
             .iter()
-            .find(|(_, _, url)| url.contains(url_substr))
-            .map(|(sid, _, _)| sid.clone())
+            .find(|(_, _, ttype, url)| {
+                (ttype == "iframe" || ttype == "page") && url.contains(url_substr)
+            })
+            .map(|(sid, _, _, _)| sid.clone())
+    }
+
+    /// Restituisce il `sessionId` già collegato per uno specifico `targetId`, se presente.
+    pub fn find_session_by_target_id(&self, target_id: &str) -> Option<String> {
+        self.attached_sessions
+            .iter()
+            .find(|(_, tid, _, _)| tid == target_id)
+            .map(|(sid, _, _, _)| sid.clone())
     }
 
     /// Raccoglie gli eventi CDP asincroni in arrivo per un intervallo limitato senza bloccare.
@@ -368,7 +507,38 @@ mod tests {
         assert_eq!(decoded, payload);
     }
 
-    /// Verifica cattura di eventi OOPIF `Target.attachedToTarget` tramite un server TCP loopback simulato.
+    /// Verifica che `http_get_localhost` ritorni subito su HTTP/1.1 keep-alive usando `Content-Length`.
+    #[test]
+    fn test_http_get_keepalive_content_length() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = r#"{"webSocketDebuggerUrl":"ws://127.0.0.1:9229/devtools/browser/abc"}"#;
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut br = BufReader::new(sock.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                br.read_line(&mut line).unwrap();
+                if line == "\r\n" || line == "\n" || line.is_empty() { break; }
+            }
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+            sock.flush().unwrap();
+            // Mantiene il socket aperto come fa Chrome DevTools
+            std::thread::sleep(Duration::from_secs(2));
+        });
+        let t0 = Instant::now();
+        let got = http_get_localhost(port, "/json/version").unwrap();
+        assert!(t0.elapsed() < Duration::from_millis(800), "Non deve attendere EOF keep-alive");
+        assert_eq!(got, body);
+        let _ = server.join();
+    }
+
+    /// Verifica cattura di eventi OOPIF `Target.attachedToTarget` e successivo `Target.targetInfoChanged`.
     #[test]
     fn test_cdp_captures_attached_iframe_session() {
         use std::net::TcpListener;
@@ -395,14 +565,65 @@ mod tests {
                 f.extend_from_slice(b);
                 s.write_all(&f).unwrap();
             };
-            let ev = r#"{"method":"Target.attachedToTarget","params":{"sessionId":"SID_IFRAME","targetInfo":{"type":"iframe","url":"https://ippica-static.snai.it/?theme=dark"}}}"#;
-            send_text(&mut sock, ev);
+            let sw = r#"{"method":"Target.attachedToTarget","params":{"sessionId":"SID_SW","targetInfo":{"targetId":"TID_SW","type":"service_worker","url":"https://ippica-static.snai.it/ngsw-worker.js"}}}"#;
+            let ev1 = r#"{"method":"Target.attachedToTarget","params":{"sessionId":"SID_IFRAME","targetInfo":{"targetId":"TID_IFR","type":"iframe","url":"about:blank"}}}"#;
+            let ev2 = r#"{"method":"Target.targetInfoChanged","params":{"targetInfo":{"targetId":"TID_IFR","type":"iframe","url":"https://ippica-static.snai.it/?theme=dark"}}}"#;
+            send_text(&mut sock, sw);
+            send_text(&mut sock, ev1);
+            send_text(&mut sock, ev2);
             send_text(&mut sock, r#"{"id":1,"result":{"ok":true}}"#);
         });
         let mut cdp = CdpClient::connect(port, "/devtools/browser/test").unwrap();
         let res = cdp.call("Target.setAutoAttach", json!({ "autoAttach": true }), Some("SID_PAGE")).unwrap();
         assert_eq!(res["ok"], json!(true));
         assert_eq!(cdp.find_attached_session("ippica-static.snai.it").as_deref(), Some("SID_IFRAME"));
+        assert_eq!(cdp.find_session_by_target_id("TID_IFR").as_deref(), Some("SID_IFRAME"));
+        server.join().unwrap();
+    }
+
+    /// Verifica cattura del contesto JS di un iframe same-site dentro `page_sid` tramite `Runtime.executionContextCreated`.
+    #[test]
+    fn test_cdp_captures_same_site_iframe_execution_context() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut br = BufReader::new(sock.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                br.read_line(&mut line).unwrap();
+                if line == "\r\n" || line == "\n" || line.is_empty() { break; }
+            }
+            let accept = compute_ws_accept("dGhlIHNhbXBsZSBub25jZQ==");
+            let resp = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
+            sock.write_all(resp.as_bytes()).unwrap();
+            let _ = read_server_frame(&mut br).unwrap();
+            let send_text = |s: &mut TcpStream, txt: &str| {
+                let b = txt.as_bytes();
+                let mut f = vec![0x81, b.len() as u8];
+                if b.len() > 125 {
+                    f = vec![0x81, 126, ((b.len() >> 8) & 0xFF) as u8, (b.len() & 0xFF) as u8];
+                }
+                f.extend_from_slice(b);
+                s.write_all(&f).unwrap();
+            };
+            let ctx1 = r#"{"method":"Runtime.executionContextCreated","sessionId":"SID_PAGE","params":{"context":{"id":1,"origin":"https://www.snai.it","auxData":{"isDefault":true,"frameId":"F_MAIN"}}}}"#;
+            let ctx2 = r#"{"method":"Runtime.executionContextCreated","sessionId":"SID_PAGE","params":{"context":{"id":7,"origin":"https://ippica-static.snai.it","auxData":{"isDefault":true,"frameId":"F_IPPICA"}}}}"#;
+            send_text(&mut sock, ctx1);
+            send_text(&mut sock, ctx2);
+            send_text(&mut sock, r#"{"id":1,"result":{}}"#);
+        });
+        let mut cdp = CdpClient::connect(port, "/devtools/browser/test").unwrap();
+        let _ = cdp.call("Runtime.enable", json!({}), Some("SID_PAGE")).unwrap();
+        assert_eq!(
+            cdp.find_execution_context("ippica-static.snai.it", None),
+            Some(("SID_PAGE".to_string(), 7))
+        );
+        assert_eq!(
+            cdp.find_execution_context("other-frame", Some("F_IPPICA")),
+            Some(("SID_PAGE".to_string(), 7))
+        );
         server.join().unwrap();
     }
 }

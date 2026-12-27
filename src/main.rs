@@ -57,6 +57,9 @@ fn main() -> Result<()> {
                             let _ = evt_tx.send(GuiEvent::DataLoaded { date, dates, races, upcoming, evaluation, active_params: params });
                             let (history, latest, active_params, saved_settings) = orchestrator::load_wfo_state(api_bg.as_ref());
                             let _ = evt_tx.send(GuiEvent::WfoHistoryLoaded { history, latest, active_params, saved_settings });
+                            if let Ok((summary, _)) = orchestrator::settle_and_load_real_bets(api_bg.as_ref()) {
+                                let _ = evt_tx.send(GuiEvent::RealBetsLoaded { summary, message: None });
+                            }
                             Ok(())
                         }
                         GuiCommand::SyncFast { params, .. } => {
@@ -64,6 +67,10 @@ fn main() -> Result<()> {
                             let (dates, races, evaluation) = orchestrator::load_date_predictions(api_bg.as_ref(), &d, &DbFilter::default(), &params)?;
                             let upcoming = orchestrator::load_upcoming_predictions(api_bg.as_ref(), &today_bg, &DbFilter::default(), &params)?;
                             let _ = evt_tx.send(GuiEvent::SyncFinished { date: d, dates, races, upcoming, evaluation, message: msg, timestamp: Local::now().format("%H:%M:%S").to_string() });
+                            if let Ok((summary, settled)) = orchestrator::settle_and_load_real_bets(api_bg.as_ref()) {
+                                let note = (settled > 0).then(|| format!("Liquidate automaticamente {settled} puntate reali."));
+                                let _ = evt_tx.send(GuiEvent::RealBetsLoaded { summary, message: note });
+                            }
                             Ok(())
                         }
                         GuiCommand::SyncFull { giorno, params } => {
@@ -71,6 +78,10 @@ fn main() -> Result<()> {
                             let (dates, races, evaluation) = orchestrator::load_date_predictions(api_bg.as_ref(), &d, &DbFilter::default(), &params)?;
                             let upcoming = orchestrator::load_upcoming_predictions(api_bg.as_ref(), &today_bg, &DbFilter::default(), &params)?;
                             let _ = evt_tx.send(GuiEvent::SyncFinished { date: d, dates, races, upcoming, evaluation, message: msg, timestamp: Local::now().format("%H:%M:%S").to_string() });
+                            if let Ok((summary, settled)) = orchestrator::settle_and_load_real_bets(api_bg.as_ref()) {
+                                let note = (settled > 0).then(|| format!("Liquidate automaticamente {settled} puntate reali."));
+                                let _ = evt_tx.send(GuiEvent::RealBetsLoaded { summary, message: note });
+                            }
                             Ok(())
                         }
                         GuiCommand::SyncArchive { from_date, to_date, force_from_zero, concurrency } => {
@@ -104,8 +115,61 @@ fn main() -> Result<()> {
                             Ok(())
                         }
                         GuiCommand::LaunchSnaiAutobet { request } => {
-                            let outcome = orchestrator::launch_snai_autobet(api_bg.as_ref(), &request, &send_prog)?;
+                            let outcome = match orchestrator::launch_snai_autobet(api_bg.as_ref(), &request, &send_prog) {
+                                Ok(o) => o,
+                                Err(e) => {
+                                    let msg = format!("Errore comunicazione browser/CDP: {e:#}");
+                                    let items = request
+                                        .selections
+                                        .iter()
+                                        .map(|s| ippica_contracts::AutobetItemResult {
+                                            track_name: s.track_name.clone(),
+                                            race_number: s.race_number,
+                                            horse_name: s.horse_name.clone(),
+                                            inserted: false,
+                                            detail: msg.clone(),
+                                        })
+                                        .collect();
+                                    ippica_contracts::AutobetOutcome {
+                                        browser_used: "chrome/edge".into(),
+                                        inserted_count: 0,
+                                        total_count: request.selections.len(),
+                                        items,
+                                        message: msg,
+                                    }
+                                }
+                            };
                             let _ = evt_tx.send(GuiEvent::AutobetFinished { outcome });
+                            Ok(())
+                        }
+                        GuiCommand::SaveRealBets { bets } => {
+                            let (summary, inserted, settled) = orchestrator::save_real_bets_and_settle(api_bg.as_ref(), &bets)?;
+                            let msg = if settled > 0 {
+                                format!("Salvate {inserted} puntate reali (liquidate subito: {settled}) in ippica_real_bets.db.")
+                            } else {
+                                format!("Salvate {inserted} puntate reali in ippica_real_bets.db.")
+                            };
+                            let _ = evt_tx.send(GuiEvent::RealBetsLoaded { summary, message: Some(msg) });
+                            Ok(())
+                        }
+                        GuiCommand::UpdateRealBetStatus { id, status, payout_eur } => {
+                            let summary = orchestrator::update_real_bet_and_reload(api_bg.as_ref(), id, status, payout_eur)?;
+                            let _ = evt_tx.send(GuiEvent::RealBetsLoaded { summary, message: Some("Stato puntata reale aggiornato.".into()) });
+                            Ok(())
+                        }
+                        GuiCommand::DeleteRealBet { id } => {
+                            let summary = orchestrator::delete_real_bet_and_reload(api_bg.as_ref(), id)?;
+                            let _ = evt_tx.send(GuiEvent::RealBetsLoaded { summary, message: Some("Puntata reale eliminata.".into()) });
+                            Ok(())
+                        }
+                        GuiCommand::SettleRealBets => {
+                            let (summary, settled) = orchestrator::settle_and_load_real_bets(api_bg.as_ref())?;
+                            let _ = evt_tx.send(GuiEvent::RealBetsLoaded { summary, message: Some(format!("Verifica esiti completata: {settled} puntate liquidate.")) });
+                            Ok(())
+                        }
+                        GuiCommand::LoadRealBets => {
+                            let summary = orchestrator::load_real_bets_summary(api_bg.as_ref())?;
+                            let _ = evt_tx.send(GuiEvent::RealBetsLoaded { summary, message: None });
                             Ok(())
                         }
                         GuiCommand::ResetWfo => {

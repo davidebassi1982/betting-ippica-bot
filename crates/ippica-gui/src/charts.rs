@@ -1,18 +1,26 @@
 //! Grafici vettoriali interattivi `egui::Painter`: Equity Curve €, High-Water Mark, Drawdown e P&L per fold.
 
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
-use ippica_contracts::WfoResult;
+use ippica_contracts::{RealBetPerformanceSummary, WfoResult};
 
-/// Disegna il pannello grafico superiore (Equity Curve €) e il grafico inferiore commutabile (Drawdown / P&L per Fold).
-pub fn render_wfo_charts(ui: &mut egui::Ui, res: &WfoResult, chart_mode: &mut u8, show_ev_line: &mut bool) {
+/// Disegna il pannello grafico superiore (Equity Curve WFO + EV + Puntate Reali) e il grafico secondario.
+pub fn render_wfo_charts(
+    ui: &mut egui::Ui,
+    res: &WfoResult,
+    real_summary: &RealBetPerformanceSummary,
+    chart_mode: &mut u8,
+    show_ev_line: &mut bool,
+    show_real_line: &mut bool,
+) {
     ui.horizontal_wrapped(|ui| {
         ui.checkbox(show_ev_line, "Mostra linea Atteso (EV)");
+        ui.checkbox(show_real_line, "Mostra Equity Puntate Reali");
         ui.separator();
         ui.label(RichText::new("Vista secondaria:").size(12.0).color(Color32::GRAY));
         ui.selectable_value(chart_mode, 0, "Underwater Drawdown €");
         ui.selectable_value(chart_mode, 1, "P&L per Fold €");
     });
-    draw_equity_curve(ui, res, *show_ev_line);
+    draw_equity_curve(ui, res, real_summary, *show_ev_line, *show_real_line);
     ui.add_space(4.0);
     if *chart_mode == 0 {
         draw_drawdown_chart(ui, res);
@@ -21,8 +29,14 @@ pub fn render_wfo_charts(ui: &mut egui::Ui, res: &WfoResult, chart_mode: &mut u8
     }
 }
 
-/// Disegna la curva dei guadagni cumulati con linea €0, High-Water Mark, tacche fold e tooltip hover.
-fn draw_equity_curve(ui: &mut egui::Ui, res: &WfoResult, show_ev: bool) {
+/// Disegna la curva dei guadagni cumulati WFO affiancata a EV e alle puntate reali live.
+fn draw_equity_curve(
+    ui: &mut egui::Ui,
+    res: &WfoResult,
+    real_summary: &RealBetPerformanceSummary,
+    show_ev: bool,
+    show_real: bool,
+) {
     let desired = Vec2::new(ui.available_width().max(320.0), 185.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::hover());
     let painter = ui.painter_at(rect);
@@ -39,12 +53,19 @@ fn draw_equity_curve(ui: &mut egui::Ui, res: &WfoResult, show_ev: bool) {
     let plot = Rect::from_min_max(Pos2::new(rect.left() + 56.0, rect.top() + 20.0), Pos2::new(rect.right() - 16.0, rect.bottom() - pad + 10.0));
     let mut y_min = 0.0_f64;
     let mut y_max = 0.0_f64;
+    let real_pts = &real_summary.equity_curve;
     for p in pts {
         y_min = y_min.min(p.cum_profit_eur);
         y_max = y_max.max(p.high_water_eur).max(p.cum_profit_eur);
         if show_ev {
             y_min = y_min.min(p.cum_expected_profit_eur);
             y_max = y_max.max(p.cum_expected_profit_eur);
+        }
+    }
+    if show_real {
+        for rp in real_pts {
+            y_min = y_min.min(rp.cum_profit_eur);
+            y_max = y_max.max(rp.cum_profit_eur);
         }
     }
     if (y_max - y_min).abs() < 1e-6 { y_max += 10.0; y_min -= 10.0; }
@@ -91,10 +112,30 @@ fn draw_equity_curve(ui: &mut egui::Ui, res: &WfoResult, show_ev: bool) {
     }
     painter.add(egui::Shape::line(eq_line.clone(), Stroke::new(2.0_f32, eq_col)));
 
-    let legend = if show_ev {
-        "Equity Reale € (verde/rossa) | Atteso EV € (azzurro) | HWM (oro)"
-    } else {
-        "Equity Reale € (verde/rossa) | HWM (oro)"
+    let real_col = Color32::from_rgb(255, 165, 50);
+    if show_real && !real_pts.is_empty() {
+        let mut r_line = Vec::with_capacity(real_pts.len());
+        for rp in real_pts {
+            let x_idx = pts
+                .iter()
+                .position(|p| p.date.as_str() >= rp.date.as_str())
+                .unwrap_or(pts.len().saturating_sub(1));
+            let pos = Pos2::new(map_x(x_idx), map_y(rp.cum_profit_eur));
+            r_line.push(pos);
+        }
+        if r_line.len() >= 2 {
+            painter.add(egui::Shape::line(r_line.clone(), Stroke::new(2.4_f32, real_col)));
+        }
+        for pos in r_line {
+            painter.circle_filled(pos, 3.6, real_col);
+        }
+    }
+
+    let legend = match (show_ev, show_real && !real_pts.is_empty()) {
+        (true, true) => "WFO Reale € (verde/rossa) | WFO EV € (azzurro) | Puntate Reali € (arancio) | HWM (oro)",
+        (true, false) => "Equity Reale € (verde/rossa) | Atteso EV € (azzurro) | HWM (oro)",
+        (false, true) => "WFO Reale € (verde/rossa) | Puntate Reali € (arancio) | HWM (oro)",
+        (false, false) => "Equity Reale € (verde/rossa) | HWM (oro)",
     };
     painter.text(Pos2::new(plot.left() + 4.0, rect.top() + 8.0), Align2::LEFT_CENTER, legend, FontId::proportional(11.0), Color32::LIGHT_GRAY);
     painter.text(Pos2::new(plot.left(), rect.bottom() - 8.0), Align2::LEFT_CENTER, &pts.first().unwrap().date, FontId::monospace(10.0), Color32::GRAY);

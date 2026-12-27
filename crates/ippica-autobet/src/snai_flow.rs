@@ -57,10 +57,18 @@ pub fn profile_dir() -> PathBuf {
     dir
 }
 
-/// Avvia Chrome/Edge su `https://www.snai.it/ippica` lasciando il browser aperto per login e conferma manuale.
+/// Salva in modo best-effort la traccia diagnostica dell'ultimo avvio autobet accanto al profilo browser.
+pub fn write_debug_log(profile: &Path, lines: &[String]) {
+    let dir = profile.parent().unwrap_or(profile);
+    let log_path = dir.join("autobet_last.log");
+    let _ = std::fs::write(log_path, lines.join("\n"));
+}
+
+/// Avvia Chrome/Edge su `https://www.snai.it/ippica` abilitando CDP locale e lasciando il browser aperto per login e conferma manuale.
 pub fn spawn_snai_browser(browser: &Path, port: u16, profile: &Path) -> Result<()> {
     Command::new(browser)
         .arg(format!("--remote-debugging-port={port}"))
+        .arg("--remote-allow-origins=*")
         .arg(format!("--user-data-dir={}", profile.display()))
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
@@ -211,7 +219,8 @@ pub fn build_snai_injection_js(req: &AutobetRequest) -> String {
     const raceBtns = Array.from(matchTrack.querySelectorAll('app-corsa-item-list app-corsa-item > button'));
     const raceBtn = raceBtns.find((b) => {{
       const numEl = b.querySelector('span.font-bold');
-      const n = numEl ? parseInt((numEl.innerText || '').trim(), 10) : NaN;
+      const raw = numEl ? (numEl.innerText || '') : (b.innerText || '');
+      const n = parseInt(raw.trim(), 10);
       return n === sel.race_number;
     }});
     if (!raceBtn) {{

@@ -4,9 +4,10 @@ use anyhow::Result;
 use chrono::{Local, Utc};
 use ippica_contracts::{
     ArchiveOverview, AutobetOutcome, AutobetRequest, BackendDllApi, DbFilter, Discipline,
-    EvaluationSummary, HistoricalRaceRecord, HttpBatchRequest, ModelParams, ParseIndexRequest,
-    ParseMeetingRequest, ParsePrestazioniRequest, ParseStatisticheRequest, PersonKey,
-    RacePrediction, ScopeKind, SyncProgress, WfoConfig, WfoResult, WfoRunRecord, WfoUiSettings,
+    EvaluationSummary, HistoricalRaceRecord, HttpBatchRequest, ModelParams, NewRealBet,
+    ParseIndexRequest, ParseMeetingRequest, ParsePrestazioniRequest, ParseStatisticheRequest,
+    PersonKey, RacePrediction, RealBetPerformanceSummary, RealBetRecord, RealBetStatus,
+    ScopeKind, SyncProgress, WfoConfig, WfoResult, WfoRunRecord, WfoUiSettings,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
@@ -392,6 +393,54 @@ pub fn launch_snai_autobet(
         ),
     });
     api.autobet_launch_snai(req)
+}
+
+/// Carica l'intero registro delle puntate reali e calcola metriche ed equity curve.
+pub fn load_real_bets_summary(api: &dyn BackendDllApi) -> Result<RealBetPerformanceSummary> {
+    let raw = api.storage_call("list_real_bets", json!({}))?;
+    let records: Vec<RealBetRecord> = serde_json::from_value(raw)?;
+    Ok(RealBetPerformanceSummary::from_records(records))
+}
+
+/// Liquida eventuali puntate reali `pending` incrociandole con `ippica.db` e restituisce il riepilogo aggiornato.
+pub fn settle_and_load_real_bets(api: &dyn BackendDllApi) -> Result<(RealBetPerformanceSummary, usize)> {
+    let now = Utc::now().to_rfc3339();
+    let res = api.storage_call("settle_real_bets", json!({ "now_iso": now }))?;
+    let settled = res.get("settled").and_then(serde_json::Value::as_u64).unwrap_or(0) as usize;
+    Ok((load_real_bets_summary(api)?, settled))
+}
+
+/// Salva un batch di puntate reali in `ippica_real_bets.db`, tenta subito la liquidazione e ricarica il riepilogo.
+pub fn save_real_bets_and_settle(
+    api: &dyn BackendDllApi,
+    bets: &[NewRealBet],
+) -> Result<(RealBetPerformanceSummary, usize, usize)> {
+    let now = Utc::now().to_rfc3339();
+    let ins = api.storage_call("save_real_bets", json!({ "bets": bets, "now_iso": now }))?;
+    let inserted = ins.get("inserted").and_then(serde_json::Value::as_u64).unwrap_or(0) as usize;
+    let (summary, settled) = settle_and_load_real_bets(api)?;
+    Ok((summary, inserted, settled))
+}
+
+/// Aggiorna stato e vincita di una puntata reale e restituisce il riepilogo aggiornato.
+pub fn update_real_bet_and_reload(
+    api: &dyn BackendDllApi,
+    id: i64,
+    status: RealBetStatus,
+    payout_eur: Option<f64>,
+) -> Result<RealBetPerformanceSummary> {
+    let now = Utc::now().to_rfc3339();
+    api.storage_call(
+        "update_real_bet_status",
+        json!({ "id": id, "status": status, "payout_eur": payout_eur, "now_iso": now }),
+    )?;
+    load_real_bets_summary(api)
+}
+
+/// Elimina una puntata reale dal DB indipendente e restituisce il riepilogo aggiornato.
+pub fn delete_real_bet_and_reload(api: &dyn BackendDllApi, id: i64) -> Result<RealBetPerformanceSummary> {
+    api.storage_call("delete_real_bet", json!({ "id": id }))?;
+    load_real_bets_summary(api)
 }
 
 /// Utility helper per convertire `ScopeKind` nei comandi CLI.

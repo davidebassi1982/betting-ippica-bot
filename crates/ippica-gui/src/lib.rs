@@ -3,16 +3,19 @@
 mod charts;
 mod tab_archive;
 mod tab_races;
+mod tab_real_bets;
 mod tab_results;
 mod tab_wfo;
 
 use chrono::{Duration, NaiveDate};
 use eframe::egui::{self, Color32, RichText, Stroke};
 use ippica_contracts::{
-    country_from_track_code, ArchiveOverview, AutobetOutcome, Discipline, EvaluationSummary,
-    GuiCommand, GuiEvent, GuiHostBridge, ModelParams, PastPerformanceRow, RacePrediction,
-    SyncProgress, WfoConfig, WfoResult, WfoRunRecord, WfoUiSettings,
+    country_from_track_code, ArchiveOverview, AutobetOutcome, AutobetRequest, Discipline,
+    EvaluationSummary, GuiCommand, GuiEvent, GuiHostBridge, ModelParams, NewRealBet,
+    PastPerformanceRow, RacePrediction, RealBetPerformanceSummary, SyncProgress, WfoConfig,
+    WfoResult, WfoRunRecord, WfoUiSettings,
 };
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -23,6 +26,7 @@ use std::time::{Duration as StdDuration, Instant};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
     Races,
+    RealBets,
     Results,
     Archive,
     Wfo,
@@ -67,6 +71,11 @@ struct IppicaGuiApp {
     wfo_history: Vec<WfoRunRecord>,
     chart_mode: u8,
     show_ev_line: bool,
+    show_real_line: bool,
+    real_bets: RealBetPerformanceSummary,
+    real_drafts: HashMap<(i64, String), (f64, f64)>,
+    manual_bet_draft: tab_real_bets::ManualBetDraft,
+    last_autobet_request: Option<AutobetRequest>,
     last_saved_wfo_settings: Option<WfoUiSettings>,
     settings_dirty_since: Option<Instant>,
     autobet_modal: Option<AutobetOutcome>,
@@ -106,6 +115,7 @@ impl IppicaGuiApp {
             .map(|d| (d - Duration::days(89)).format("%Y-%m-%d").to_string())
             .unwrap_or_else(|_| today.clone());
         let active_tab = match bridge.config.initial_tab.as_deref() {
+            Some("real_bets") | Some("puntate") => ActiveTab::RealBets,
             Some("results") => ActiveTab::Results,
             Some("archive") => ActiveTab::Archive,
             Some("wfo") => ActiveTab::Wfo,
@@ -153,6 +163,11 @@ impl IppicaGuiApp {
             wfo_history: Vec::new(),
             chart_mode: 0,
             show_ev_line: true,
+            show_real_line: true,
+            real_bets: RealBetPerformanceSummary::default(),
+            real_drafts: HashMap::new(),
+            manual_bet_draft: tab_real_bets::ManualBetDraft::new(&today),
+            last_autobet_request: None,
             last_saved_wfo_settings: None,
             settings_dirty_since: None,
             autobet_modal: None,
@@ -272,6 +287,14 @@ impl IppicaGuiApp {
                     self.progress = None;
                     self.status_msg = outcome.message.clone();
                     self.autobet_modal = Some(outcome);
+                }
+                GuiEvent::RealBetsLoaded { summary, message } => {
+                    self.real_bets = summary;
+                    self.busy = false;
+                    self.progress = None;
+                    if let Some(m) = message {
+                        self.status_msg = m;
+                    }
                 }
                 GuiEvent::WfoReset { active_params, message } => {
                     self.wfo_result = None;
@@ -407,6 +430,7 @@ impl IppicaGuiApp {
             }
             ui.separator();
             ui.selectable_value(&mut self.active_tab, ActiveTab::Races, "Corse & Pronostici");
+            ui.selectable_value(&mut self.active_tab, ActiveTab::RealBets, "Puntate Reali");
             ui.selectable_value(&mut self.active_tab, ActiveTab::Results, "Risultati vs Pronostici");
             ui.selectable_value(&mut self.active_tab, ActiveTab::Archive, "Archivio Storico");
             ui.selectable_value(&mut self.active_tab, ActiveTab::Wfo, "Walk-Forward & Grafici");
@@ -476,8 +500,9 @@ impl eframe::App for IppicaGuiApp {
                 let countries = Self::available_countries(src);
                 let filtered = self.apply_filters(src);
                 let (mut country, mut disc, mut search) = (self.selected_country.clone(), self.discipline, self.search.clone());
-                let (clicked, autobet_req) = tab_races::render_races_tab(
-                    ui, &filtered, &countries, &self.active_params, &mut self.wfo_config.stake_eur, self.busy,
+                let (clicked, autobet_req, save_real) = tab_races::render_races_tab(
+                    ui, &filtered, &countries, &self.active_params, &mut self.wfo_config.stake_eur,
+                    &mut self.real_drafts, &self.real_bets.records, self.busy,
                     &mut country, &mut disc, &mut search,
                     &mut self.only_recommended_bets, &mut self.show_selected_date_all,
                     &mut self.selected_race_id, &self.selected_date,
@@ -489,8 +514,19 @@ impl eframe::App for IppicaGuiApp {
                     self.horse_modal = Some((hid.clone(), hname, Vec::new()));
                     let _ = self.cmd_tx.send(GuiCommand::LoadHorseHistory { horse_id: hid, before_date: self.selected_date.clone() });
                 }
+                if let Some(bets) = save_real {
+                    self.dispatch_cmd(GuiCommand::SaveRealBets { bets });
+                }
                 if let Some(request) = autobet_req {
+                    self.last_autobet_request = Some(request.clone());
                     self.dispatch_cmd(GuiCommand::LaunchSnaiAutobet { request });
+                }
+            }
+            ActiveTab::RealBets => {
+                if let Some(cmd) = tab_real_bets::render_real_bets_tab(
+                    ui, &self.real_bets, self.wfo_result.as_ref(), &mut self.manual_bet_draft, self.busy,
+                ) {
+                    self.dispatch_cmd(cmd);
                 }
             }
             ActiveTab::Results => {
@@ -511,10 +547,12 @@ impl eframe::App for IppicaGuiApp {
                 let wfo_paused = self.pause_flag.load(Ordering::SeqCst);
                 let (action, toggle_pause, stop) = tab_wfo::render_wfo_tab(
                     ui, &mut self.wfo_config, &mut self.wfo_start_input,
-                    self.wfo_result.as_ref(), &self.wfo_history, &self.archive_overview,
-                    &self.active_params, &mut self.chart_mode, &mut self.show_ev_line, self.busy,
+                    self.wfo_result.as_ref(), &self.wfo_history, &self.real_bets, &self.archive_overview,
+                    &self.active_params, &mut self.chart_mode, &mut self.show_ev_line, &mut self.show_real_line, self.busy,
                     self.wfo_running, wfo_paused, self.progress.as_ref(), &self.today_date,
-                    |u, res, mode, show_ev| charts::render_wfo_charts(u, res, mode, show_ev),
+                    |u, res, real_sum, mode, show_ev, show_real| {
+                        charts::render_wfo_charts(u, res, real_sum, mode, show_ev, show_real)
+                    },
                 );
                 self.wfo_config.start_date = (!self.wfo_start_input.trim().is_empty())
                     .then(|| self.wfo_start_input.trim().to_string());
@@ -527,6 +565,7 @@ impl eframe::App for IppicaGuiApp {
 
         if let Some(outcome) = self.autobet_modal.clone() {
             let mut open = true;
+            let mut close_after_save = false;
             egui::Window::new("Esito Inserimento Schedina snai.it/ippica")
                 .open(&mut open)
                 .default_width(600.0)
@@ -547,8 +586,43 @@ impl eframe::App for IppicaGuiApp {
                     });
                     ui.separator();
                     ui.label(RichText::new("Nessuna scommessa è stata inviata: effettua Accedi e premi Scommetti manualmente nel browser aperto.").size(11.5).color(Color32::GOLD));
+                    if outcome.inserted_count > 0 {
+                        if ui.button(RichText::new("Salva inserite come Puntate Reali").color(Color32::LIGHT_GREEN).strong()).clicked() {
+                            if let Some(ref req) = self.last_autobet_request {
+                                let bets: Vec<NewRealBet> = outcome
+                                    .items
+                                    .iter()
+                                    .filter(|it| it.inserted)
+                                    .filter_map(|it| {
+                                        let sel = req.selections.iter().find(|s| s.track_name == it.track_name && s.race_number == it.race_number && s.horse_name == it.horse_name)?;
+                                        Some(NewRealBet {
+                                            race_db_id: None,
+                                            race_date: self.today_date.clone(),
+                                            track_code: String::new(),
+                                            track_name: sel.track_name.clone(),
+                                            country: "ALTRO".into(),
+                                            discipline: sel.discipline,
+                                            race_number: sel.race_number,
+                                            horse_id: format!("snai_{}", sel.horse_name.to_ascii_lowercase().replace(' ', "_")),
+                                            horse_name: sel.horse_name.clone(),
+                                            saddle_number: sel.saddle_number,
+                                            model_prob_win: 0.0,
+                                            model_edge_pct: None,
+                                            odds_played: sel.expected_odds.unwrap_or(2.0).max(1.01),
+                                            stake_eur: req.stake_eur.max(1.0),
+                                            notes: "Inserita da SNAI autobet".into(),
+                                        })
+                                    })
+                                    .collect();
+                                if !bets.is_empty() {
+                                    self.dispatch_cmd(GuiCommand::SaveRealBets { bets });
+                                }
+                            }
+                            close_after_save = true;
+                        }
+                    }
                 });
-            if !open { self.autobet_modal = None; }
+            if !open || close_after_save { self.autobet_modal = None; }
         }
 
         if let Some((hid, hname, rows)) = self.horse_modal.clone() {

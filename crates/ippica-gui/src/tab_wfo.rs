@@ -5,7 +5,8 @@ use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, DatePickerButton, TableBuilder};
 use ippica_contracts::{
     compute_wfo_windows, known_countries, ArchiveOverview, Discipline, GuiCommand, ModelParams,
-    ScopeKind, SyncProgress, WfoConfig, WfoModelKind, WfoResult, WfoRunRecord,
+    RealBetPerformanceSummary, ScopeKind, SyncProgress, WfoConfig, WfoModelKind, WfoResult,
+    WfoRunRecord,
 };
 
 /// Limita una data ISO al massimo alla data odierna.
@@ -21,16 +22,18 @@ pub fn render_wfo_tab(
     start_input: &mut String,
     result: Option<&WfoResult>,
     history: &[WfoRunRecord],
+    real_summary: &RealBetPerformanceSummary,
     ov: &ArchiveOverview,
     active_params: &ModelParams,
     chart_mode: &mut u8,
     show_ev_line: &mut bool,
+    show_real_line: &mut bool,
     busy: bool,
     wfo_running: bool,
     wfo_paused: bool,
     progress: Option<&SyncProgress>,
     today_date: &str,
-    draw_charts: impl FnOnce(&mut egui::Ui, &WfoResult, &mut u8, &mut bool),
+    draw_charts: impl FnOnce(&mut egui::Ui, &WfoResult, &RealBetPerformanceSummary, &mut u8, &mut bool, &mut bool),
 ) -> (Option<GuiCommand>, bool, bool) {
     let mut cmd = None;
     let mut toggle_pause = false;
@@ -257,7 +260,39 @@ pub fn render_wfo_tab(
     });
 
     ui.add_space(4.0);
-    draw_charts(ui, res, chart_mode, show_ev_line);
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        let rm = &real_summary.metrics;
+        ui.strong("Confronto diretto: Backtesting WFO (OOS) vs Puntate Reali (ippica_real_bets.db)");
+        egui::Grid::new("wfo_vs_real_grid").striped(true).spacing([18.0, 3.0]).show(ui, |ui| {
+            ui.strong("Metrica");
+            ui.strong("Backtest WFO");
+            ui.strong("Puntate Reali");
+            ui.end_row();
+            ui.label("Scommesse liquidate");
+            ui.label(format!("{} ({} win)", m.total_bets, m.total_wins));
+            ui.label(format!("{} ({} win, {} in attesa)", rm.settled_bets, rm.won_bets, rm.pending_bets));
+            ui.end_row();
+            ui.label("Stake €");
+            ui.label(format!("{:.2} €", m.total_stake_eur));
+            ui.label(format!("{:.2} €", rm.settled_stake_eur));
+            ui.end_row();
+            ui.label("Profitto Reale / EV");
+            ui.label(format!("{:+.2} € / {:+.2} €", m.net_profit_eur, m.expected_profit_eur));
+            ui.label(format!("{:+.2} € / {:+.2} €", rm.net_profit_eur, rm.expected_profit_eur));
+            ui.end_row();
+            ui.label("ROI Reale / Atteso");
+            ui.label(format!("{:+.2}% / {:+.2}%", m.roi_pct, m.expected_roi_pct));
+            ui.label(format!("{:+.2}% / {:+.2}%", rm.roi_pct, rm.expected_roi_pct));
+            ui.end_row();
+            ui.label("Profit Factor / Max DD");
+            ui.label(format!("{} / -{:.2} €", m.profit_factor.map(|v| format!("{v:.2}")).unwrap_or_else(|| "-".into()), m.max_drawdown_eur));
+            ui.label(format!("{} / -{:.2} €", rm.profit_factor.map(|v| format!("{v:.2}")).unwrap_or_else(|| "-".into()), rm.max_drawdown_eur));
+            ui.end_row();
+        });
+    });
+
+    ui.add_space(4.0);
+    draw_charts(ui, res, real_summary, chart_mode, show_ev_line, show_real_line);
 
     ui.separator();
     ui.strong("Dettaglio Fold Walk-Forward (in avanti dal 1° giorno alla finestra odierna)");
