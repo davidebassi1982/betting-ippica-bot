@@ -286,3 +286,17 @@ __pycache__/
 *.btm.cs
 *.odx.cs
 *.xsd.cs
+
+# Rust
+/target/
+
+# SQLite databases
+*.db
+*.db-wal
+*.db-shm
+
+# Exports
+*.csv
+exports/
+predictions_*.json
+
