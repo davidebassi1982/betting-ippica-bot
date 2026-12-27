@@ -3,7 +3,7 @@
 use anyhow::Result;
 use chrono::Duration;
 use ippica_contracts::{
-    parse_iso_date, ArchiveDayStatus, ArchiveOverview, Discipline,
+    country_from_track_code, parse_iso_date, ArchiveDayStatus, ArchiveOverview, Discipline,
     HistoricalRaceRecord, HistoricalRunnerRecord, ScopeKind, WfoResult, WfoRunRecord,
 };
 use rusqlite::{params, Connection, OptionalExtension};
@@ -147,6 +147,7 @@ pub fn load_historical_races(
     conn: &Connection,
     scope: ScopeKind,
     discipline: Option<Discipline>,
+    country: Option<&str>,
     from_date: Option<&str>,
     to_date: Option<&str>,
 ) -> Result<Vec<HistoricalRaceRecord>> {
@@ -193,6 +194,10 @@ pub fn load_historical_races(
             })
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
+
+    if let Some(c) = country.map(str::trim).filter(|s| !s.is_empty()) {
+        races.retain(|r| country_from_track_code(&r.track_code, r.is_foreign).eq_ignore_ascii_case(c));
+    }
 
     if races.is_empty() {
         return Ok(races);

@@ -10,7 +10,7 @@ use anyhow::{anyhow, bail, Result};
 use ippica_contracts::{
     free_ffi_buffer, pack_ffi_result, unpack_ffi_input, DbFilter, Discipline, FfiBuffer,
     HorsePrestazioniBundle, MeetingSummary, ModelParams, ParsedRaceResult, PersonStatsBundle,
-    RaceDetail, RacePrediction, ScopeKind, WfoResult,
+    RaceDetail, RacePrediction, ScopeKind, WfoResult, WfoUiSettings,
 };
 use rusqlite::Connection;
 use serde::Deserialize;
@@ -79,6 +79,15 @@ fn dispatch(op: &str, p: Value) -> Result<Value> {
         "load_model_params" => with_conn(|c| {
             let name = req_str(&p, "name")?;
             Ok(serde_json::to_value(schema::load_model_params(c, name)?)?)
+        }),
+        "save_wfo_settings" => with_conn(|c| {
+            let settings: WfoUiSettings = serde_json::from_value(p["settings"].clone())?;
+            let now = req_str(&p, "now_iso")?;
+            schema::save_wfo_settings(c, &settings, now)?;
+            Ok(json!({"saved": true}))
+        }),
+        "load_wfo_settings" => with_conn(|c| {
+            Ok(serde_json::to_value(schema::load_wfo_settings(c)?)?)
         }),
         "upsert_meeting" => with_conn(|c| {
             let m: MeetingSummary = serde_json::from_value(p["meeting"].clone())?;
@@ -184,9 +193,10 @@ fn dispatch(op: &str, p: Value) -> Result<Value> {
         "load_historical_races" => with_conn(|c| {
             let scope: ScopeKind = serde_json::from_value(p["scope"].clone()).unwrap_or_default();
             let disc: Option<Discipline> = p.get("discipline").and_then(|v| serde_json::from_value(v.clone()).ok()).flatten();
+            let country = p.get("country").and_then(Value::as_str);
             let from = p.get("from_date").and_then(Value::as_str);
             let to = p.get("to_date").and_then(Value::as_str);
-            Ok(serde_json::to_value(archive_repo::load_historical_races(c, scope, disc, from, to)?)?)
+            Ok(serde_json::to_value(archive_repo::load_historical_races(c, scope, disc, country, from, to)?)?)
         }),
         "save_wfo_run" => with_conn(|c| {
             let result: WfoResult = serde_json::from_value(p["result"].clone())?;

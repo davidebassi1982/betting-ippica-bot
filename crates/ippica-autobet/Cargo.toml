@@ -1,0 +1,14 @@
+[package]
+name = "ippica-autobet"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "ippica_autobet"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ippica-contracts = { path = "../ippica-contracts" }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

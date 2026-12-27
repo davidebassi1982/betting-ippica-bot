@@ -9,9 +9,9 @@ mod tab_wfo;
 use chrono::{Duration, NaiveDate};
 use eframe::egui::{self, Color32, RichText, Stroke};
 use ippica_contracts::{
-    ArchiveOverview, Discipline, EvaluationSummary, GuiCommand, GuiEvent, GuiHostBridge,
-    ModelParams, PastPerformanceRow, RacePrediction, ScopeKind, SyncProgress, WfoConfig,
-    WfoResult, WfoRunRecord,
+    country_from_track_code, ArchiveOverview, AutobetOutcome, Discipline, EvaluationSummary,
+    GuiCommand, GuiEvent, GuiHostBridge, ModelParams, PastPerformanceRow, RacePrediction,
+    SyncProgress, WfoConfig, WfoResult, WfoRunRecord, WfoUiSettings,
 };
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,7 +39,7 @@ struct IppicaGuiApp {
     selected_date: String,
     dates: Vec<String>,
     active_tab: ActiveTab,
-    scope: ScopeKind,
+    selected_country: Option<String>,
     discipline: Option<Discipline>,
     search: String,
     only_recommended_bets: bool,
@@ -66,6 +66,10 @@ struct IppicaGuiApp {
     wfo_result: Option<WfoResult>,
     wfo_history: Vec<WfoRunRecord>,
     chart_mode: u8,
+    show_ev_line: bool,
+    last_saved_wfo_settings: Option<WfoUiSettings>,
+    settings_dirty_since: Option<Instant>,
+    autobet_modal: Option<AutobetOutcome>,
     frames_rendered: u32,
     exit_after_frames: Option<u32>,
 }
@@ -121,7 +125,7 @@ impl IppicaGuiApp {
             selected_date: today.clone(),
             dates: Vec::new(),
             active_tab,
-            scope: ScopeKind::All,
+            selected_country: None,
             discipline: None,
             search: String::new(),
             only_recommended_bets: false,
@@ -148,6 +152,10 @@ impl IppicaGuiApp {
             wfo_result: None,
             wfo_history: Vec::new(),
             chart_mode: 0,
+            show_ev_line: true,
+            last_saved_wfo_settings: None,
+            settings_dirty_since: None,
+            autobet_modal: None,
             frames_rendered: 0,
             exit_after_frames: bridge.config.exit_after_frames,
         };
@@ -245,10 +253,25 @@ impl IppicaGuiApp {
                     self.progress = None;
                     self.status_msg = "Walk-Forward Optimization completato.".into();
                 }
-                GuiEvent::WfoHistoryLoaded { history, latest, active_params } => {
+                GuiEvent::WfoHistoryLoaded { history, latest, active_params, saved_settings } => {
                     self.wfo_history = history;
                     if self.wfo_result.is_none() { self.wfo_result = latest; }
                     self.active_params = active_params;
+                    if let Some(s) = saved_settings {
+                        s.apply_to_config(&mut self.wfo_config);
+                        self.show_ev_line = s.show_ev_line;
+                        if let Some(ref sd) = s.start_date {
+                            self.wfo_start_input = sd.clone();
+                            self.wfo_start_initialized = true;
+                        }
+                        self.last_saved_wfo_settings = Some(s);
+                    }
+                }
+                GuiEvent::AutobetFinished { outcome } => {
+                    self.busy = false;
+                    self.progress = None;
+                    self.status_msg = outcome.message.clone();
+                    self.autobet_modal = Some(outcome);
                 }
                 GuiEvent::WfoReset { active_params, message } => {
                     self.wfo_result = None;
@@ -260,6 +283,9 @@ impl IppicaGuiApp {
                         ..Default::default()
                     };
                     self.wfo_start_input = self.wfo_config.start_date.clone().unwrap_or_default();
+                    self.show_ev_line = true;
+                    self.last_saved_wfo_settings = None;
+                    self.settings_dirty_since = None;
                     self.active_params = active_params;
                     self.wfo_running = false;
                     self.pause_flag.store(false, Ordering::SeqCst);
@@ -301,15 +327,29 @@ impl IppicaGuiApp {
         }
     }
 
-    /// Filtra un elenco di corse secondo ambito, disciplina e ricerca testuale.
+    /// Restituisce i paesi disponibili nelle corse fornite (`ITALIA` per primo, poi ordine alfabetico).
+    fn available_countries(source: &[RacePrediction]) -> Vec<String> {
+        let mut countries: Vec<String> = source
+            .iter()
+            .map(|r| country_from_track_code(&r.track_code, r.is_foreign).to_string())
+            .collect();
+        countries.sort();
+        countries.dedup();
+        if let Some(pos) = countries.iter().position(|c| c == "ITALIA") {
+            let it = countries.remove(pos);
+            countries.insert(0, it);
+        }
+        countries
+    }
+
+    /// Filtra un elenco di corse secondo paese, disciplina e ricerca testuale.
     fn apply_filters<'a>(&self, source: &'a [RacePrediction]) -> Vec<&'a RacePrediction> {
         let q = self.search.trim().to_ascii_lowercase();
         source
             .iter()
-            .filter(|r| match self.scope {
-                ScopeKind::Italia => !r.is_foreign,
-                ScopeKind::Estero => r.is_foreign,
-                ScopeKind::All => true,
+            .filter(|r| match self.selected_country.as_deref() {
+                Some(c) if !c.is_empty() => country_from_track_code(&r.track_code, r.is_foreign).eq_ignore_ascii_case(c),
+                _ => true,
             })
             .filter(|r| self.discipline.map(|d| r.discipline == d).unwrap_or(true))
             .filter(|r| {
@@ -389,11 +429,30 @@ impl IppicaGuiApp {
         }
         if matches!(cmd, GuiCommand::RunWfo { .. }) {
             self.wfo_running = true;
+            let settings = WfoUiSettings::from_config(&self.wfo_config, self.show_ev_line);
+            let _ = self.cmd_tx.send(GuiCommand::SaveWfoSettings { settings: settings.clone() });
+            self.last_saved_wfo_settings = Some(settings);
+            self.settings_dirty_since = None;
         }
-        if !matches!(cmd, GuiCommand::RefreshArchiveOverview { .. }) {
+        if !matches!(cmd, GuiCommand::RefreshArchiveOverview { .. } | GuiCommand::SaveWfoSettings { .. }) {
             self.busy = true;
         }
         let _ = self.cmd_tx.send(cmd);
+    }
+
+    /// Salva automaticamente in SQLite gli iperparametri WFO (Backtest, Test, Stake, Epoche, EV) dopo un breve debounce.
+    fn maybe_persist_wfo_settings(&mut self) {
+        let current = WfoUiSettings::from_config(&self.wfo_config, self.show_ev_line);
+        if self.last_saved_wfo_settings.as_ref() == Some(&current) {
+            self.settings_dirty_since = None;
+            return;
+        }
+        let dirty_since = *self.settings_dirty_since.get_or_insert_with(Instant::now);
+        if dirty_since.elapsed() >= StdDuration::from_millis(350) {
+            let _ = self.cmd_tx.send(GuiCommand::SaveWfoSettings { settings: current.clone() });
+            self.last_saved_wfo_settings = Some(current);
+            self.settings_dirty_since = None;
+        }
     }
 }
 
@@ -414,19 +473,24 @@ impl eframe::App for IppicaGuiApp {
         egui::CentralPanel::default().show(ctx, |ui| match self.active_tab {
             ActiveTab::Races => {
                 let src = if self.show_selected_date_all { &self.races } else { &self.upcoming };
+                let countries = Self::available_countries(src);
                 let filtered = self.apply_filters(src);
-                let (mut scope, mut disc, mut search) = (self.scope, self.discipline, self.search.clone());
-                let clicked = tab_races::render_races_tab(
-                    ui, &filtered, &self.active_params, &mut scope, &mut disc, &mut search,
+                let (mut country, mut disc, mut search) = (self.selected_country.clone(), self.discipline, self.search.clone());
+                let (clicked, autobet_req) = tab_races::render_races_tab(
+                    ui, &filtered, &countries, &self.active_params, &mut self.wfo_config.stake_eur, self.busy,
+                    &mut country, &mut disc, &mut search,
                     &mut self.only_recommended_bets, &mut self.show_selected_date_all,
                     &mut self.selected_race_id, &self.selected_date,
                 );
-                self.scope = scope;
+                self.selected_country = country;
                 self.discipline = disc;
                 self.search = search;
                 if let Some((hid, hname)) = clicked {
                     self.horse_modal = Some((hid.clone(), hname, Vec::new()));
                     let _ = self.cmd_tx.send(GuiCommand::LoadHorseHistory { horse_id: hid, before_date: self.selected_date.clone() });
+                }
+                if let Some(request) = autobet_req {
+                    self.dispatch_cmd(GuiCommand::LaunchSnaiAutobet { request });
                 }
             }
             ActiveTab::Results => {
@@ -448,15 +512,44 @@ impl eframe::App for IppicaGuiApp {
                 let (action, toggle_pause, stop) = tab_wfo::render_wfo_tab(
                     ui, &mut self.wfo_config, &mut self.wfo_start_input,
                     self.wfo_result.as_ref(), &self.wfo_history, &self.archive_overview,
-                    &self.active_params, &mut self.chart_mode, self.busy,
+                    &self.active_params, &mut self.chart_mode, &mut self.show_ev_line, self.busy,
                     self.wfo_running, wfo_paused, self.progress.as_ref(), &self.today_date,
-                    |u, res, mode| charts::render_wfo_charts(u, res, mode),
+                    |u, res, mode, show_ev| charts::render_wfo_charts(u, res, mode, show_ev),
                 );
+                self.wfo_config.start_date = (!self.wfo_start_input.trim().is_empty())
+                    .then(|| self.wfo_start_input.trim().to_string());
                 if toggle_pause { self.toggle_wfo_pause(); }
                 if stop { self.trigger_stop(); }
                 if let Some(cmd) = action { self.dispatch_cmd(cmd); }
             }
         });
+        self.maybe_persist_wfo_settings();
+
+        if let Some(outcome) = self.autobet_modal.clone() {
+            let mut open = true;
+            egui::Window::new("Esito Inserimento Schedina snai.it/ippica")
+                .open(&mut open)
+                .default_width(600.0)
+                .show(ctx, |ui| {
+                    ui.label(RichText::new(&outcome.message).strong().color(
+                        if outcome.inserted_count > 0 { Color32::LIGHT_GREEN } else { Color32::GOLD }
+                    ));
+                    ui.label(RichText::new(format!("Browser: {} | Inserite: {}/{}", outcome.browser_used, outcome.inserted_count, outcome.total_count)).size(11.5).color(Color32::GRAY));
+                    ui.separator();
+                    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                        for item in &outcome.items {
+                            let (mark, col) = if item.inserted { ("[OK]", Color32::LIGHT_GREEN) } else { ("[NO]", Color32::from_rgb(245, 135, 110)) };
+                            ui.label(RichText::new(format!(
+                                "{mark} {} C{} — {} | {}",
+                                item.track_name, item.race_number, item.horse_name, item.detail
+                            )).color(col));
+                        }
+                    });
+                    ui.separator();
+                    ui.label(RichText::new("Nessuna scommessa è stata inviata: effettua Accedi e premi Scommetti manualmente nel browser aperto.").size(11.5).color(Color32::GOLD));
+                });
+            if !open { self.autobet_modal = None; }
+        }
 
         if let Some((hid, hname, rows)) = self.horse_modal.clone() {
             let mut open = true;

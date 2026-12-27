@@ -98,6 +98,8 @@ pub struct WfoConfig {
     pub stake_eur: f64,
     pub today_date: String,
     pub scope: ScopeKind,
+    #[serde(default)]
+    pub country: Option<String>,
     pub discipline: Option<Discipline>,
     pub use_tote_odds_if_missing: bool,
     pub only_value_bets: bool,
@@ -130,6 +132,7 @@ impl Default for WfoConfig {
             stake_eur: 10.0,
             today_date: chrono::Local::now().format("%Y-%m-%d").to_string(),
             scope: ScopeKind::All,
+            country: None,
             discipline: None,
             use_tote_odds_if_missing: true,
             only_value_bets: true,
@@ -277,6 +280,105 @@ pub struct WfoResult {
     pub today_prediction_end: String,
     #[serde(default)]
     pub compute_device: String,
+}
+
+/// Valore booleano predefinito `true` per i campi `serde(default)`.
+fn default_true() -> bool {
+    true
+}
+
+/// Preferenze e iperparametri WFO salvati in modo persistente in SQLite.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WfoUiSettings {
+    pub backtest_window_days: u32,
+    pub prediction_window_days: u32,
+    pub stake_eur: f64,
+    pub nn_epochs: u32,
+    #[serde(default)]
+    pub start_date: Option<String>,
+    #[serde(default)]
+    pub model_kind: WfoModelKind,
+    #[serde(default)]
+    pub scope: ScopeKind,
+    #[serde(default)]
+    pub country: Option<String>,
+    #[serde(default)]
+    pub discipline: Option<Discipline>,
+    #[serde(default = "default_true")]
+    pub only_value_bets: bool,
+    #[serde(default = "default_true")]
+    pub show_ev_line: bool,
+}
+
+impl WfoUiSettings {
+    /// Costruisce le impostazioni persistenti a partire dalla configurazione WFO corrente e dal flag EV.
+    pub fn from_config(cfg: &WfoConfig, show_ev_line: bool) -> Self {
+        Self {
+            backtest_window_days: cfg.backtest_window_days,
+            prediction_window_days: cfg.prediction_window_days,
+            stake_eur: cfg.stake_eur,
+            nn_epochs: cfg.nn_epochs,
+            start_date: cfg.start_date.clone(),
+            model_kind: cfg.model_kind,
+            scope: cfg.scope,
+            country: cfg.country.clone(),
+            discipline: cfg.discipline,
+            only_value_bets: cfg.only_value_bets,
+            show_ev_line,
+        }
+    }
+
+    /// Applica gli iperparametri salvati alla configurazione WFO attiva.
+    pub fn apply_to_config(&self, cfg: &mut WfoConfig) {
+        cfg.backtest_window_days = self.backtest_window_days.max(1);
+        cfg.prediction_window_days = self.prediction_window_days.max(1);
+        cfg.stake_eur = self.stake_eur.max(1.0);
+        cfg.nn_epochs = self.nn_epochs.clamp(10, 500);
+        cfg.start_date = self.start_date.clone();
+        cfg.model_kind = self.model_kind;
+        cfg.scope = self.scope;
+        cfg.country = self.country.clone();
+        cfg.discipline = self.discipline;
+        cfg.only_value_bets = self.only_value_bets;
+    }
+}
+
+/// Singola selezione Vincente da inserire nella schedina su `https://www.snai.it/ippica`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutobetSelection {
+    pub track_name: String,
+    pub discipline: Discipline,
+    pub race_number: u32,
+    pub saddle_number: Option<u32>,
+    pub horse_name: String,
+    pub expected_odds: Option<f64>,
+}
+
+/// Richiesta di apertura browser e inserimento automatico delle puntate (senza login né invio).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutobetRequest {
+    pub selections: Vec<AutobetSelection>,
+    pub stake_eur: f64,
+}
+
+/// Esito di inserimento di una singola selezione nella schedina SNAI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutobetItemResult {
+    pub track_name: String,
+    pub race_number: u32,
+    pub horse_name: String,
+    pub inserted: bool,
+    pub detail: String,
+}
+
+/// Esito complessivo della sessione di inserimento assistito su `https://www.snai.it/ippica`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutobetOutcome {
+    pub browser_used: String,
+    pub inserted_count: usize,
+    pub total_count: usize,
+    pub items: Vec<AutobetItemResult>,
+    pub message: String,
 }
 
 /// Metadati salvati di una sessione WFO persistita in SQLite.

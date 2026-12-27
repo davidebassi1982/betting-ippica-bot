@@ -7,6 +7,7 @@ members = [
     "crates/ippica-parser",
     "crates/ippica-storage",
     "crates/ippica-quant",
+    "crates/ippica-autobet",
     "crates/ippica-gui",
 ]
 default-members = [
@@ -16,6 +17,7 @@ default-members = [
     "crates/ippica-parser",
     "crates/ippica-storage",
     "crates/ippica-quant",
+    "crates/ippica-autobet",
     "crates/ippica-gui",
 ]
 

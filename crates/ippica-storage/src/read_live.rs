@@ -119,10 +119,11 @@ pub fn load_upcoming_race_contexts(conn: &Connection, from_date: &str, filter: &
                 prize_eur, distance_m, track_type, specialty, going, commentary, source_url,
                 has_result, win_payout_eur, place_payouts_text, exacta_payout_eur,
                 trio_payout_eur, result_url, result_updated_at
-         FROM races WHERE meeting_date >= ?1 AND has_result = 0",
+         FROM races WHERE meeting_date >= ?1 AND has_result = 0
+         AND EXISTS (SELECT 1 FROM race_entries e WHERE e.race_id = races.id)",
     );
     append_scope_disc_filters(&mut sql, filter);
-    sql.push_str(" ORDER BY meeting_date ASC, CASE WHEN scheduled_time='' THEN '99:99' ELSE scheduled_time END ASC, is_foreign ASC, track_name ASC, race_number ASC");
+    sql.push_str(" ORDER BY meeting_date ASC, CASE WHEN scheduled_time='' THEN '99:99' WHEN length(scheduled_time)=4 THEN '0' || scheduled_time ELSE scheduled_time END ASC, is_foreign ASC, track_name ASC, race_number ASC");
 
     let track_q = filter.track_query.as_deref().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
     let mut stmt = conn.prepare(&sql)?;

@@ -4,8 +4,8 @@ use chrono::NaiveDate;
 use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, DatePickerButton, TableBuilder};
 use ippica_contracts::{
-    compute_wfo_windows, ArchiveOverview, Discipline, GuiCommand, ModelParams, ScopeKind,
-    SyncProgress, WfoConfig, WfoModelKind, WfoResult, WfoRunRecord,
+    compute_wfo_windows, known_countries, ArchiveOverview, Discipline, GuiCommand, ModelParams,
+    ScopeKind, SyncProgress, WfoConfig, WfoModelKind, WfoResult, WfoRunRecord,
 };
 
 /// Limita una data ISO al massimo alla data odierna.
@@ -24,12 +24,13 @@ pub fn render_wfo_tab(
     ov: &ArchiveOverview,
     active_params: &ModelParams,
     chart_mode: &mut u8,
+    show_ev_line: &mut bool,
     busy: bool,
     wfo_running: bool,
     wfo_paused: bool,
     progress: Option<&SyncProgress>,
     today_date: &str,
-    draw_charts: impl FnOnce(&mut egui::Ui, &WfoResult, &mut u8),
+    draw_charts: impl FnOnce(&mut egui::Ui, &WfoResult, &mut u8, &mut bool),
 ) -> (Option<GuiCommand>, bool, bool) {
     let mut cmd = None;
     let mut toggle_pause = false;
@@ -74,11 +75,17 @@ pub fn render_wfo_tab(
                 ui.add(egui::DragValue::new(&mut cfg.nn_epochs).range(20..=400));
             }
             ui.separator();
-            ui.label("Ambito:");
-            egui::ComboBox::from_id_salt("wfo_scope").selected_text(format!("{:?}", cfg.scope)).show_ui(ui, |ui| {
-                ui.selectable_value(&mut cfg.scope, ScopeKind::All, "Tutte");
-                ui.selectable_value(&mut cfg.scope, ScopeKind::Italia, "Italia");
-                ui.selectable_value(&mut cfg.scope, ScopeKind::Estero, "Estero");
+            ui.label("Paese:");
+            let country_lbl = cfg.country.as_deref().unwrap_or("Tutti i paesi");
+            egui::ComboBox::from_id_salt("wfo_country").selected_text(country_lbl).width(138.0).show_ui(ui, |ui| {
+                if ui.selectable_value(&mut cfg.country, None, "Tutti i paesi").clicked() {
+                    cfg.scope = ScopeKind::All;
+                }
+                for &c in known_countries() {
+                    if ui.selectable_value(&mut cfg.country, Some(c.to_string()), c).clicked() {
+                        cfg.scope = ScopeKind::All;
+                    }
+                }
             });
             ui.label("Disc.:");
             egui::ComboBox::from_id_salt("wfo_disc")
@@ -250,7 +257,7 @@ pub fn render_wfo_tab(
     });
 
     ui.add_space(4.0);
-    draw_charts(ui, res, chart_mode);
+    draw_charts(ui, res, chart_mode, show_ev_line);
 
     ui.separator();
     ui.strong("Dettaglio Fold Walk-Forward (in avanti dal 1° giorno alla finestra odierna)");

@@ -1,7 +1,8 @@
 //! Protocollo C-ABI JSON, strutture di richiesta/risposta delle DLL e bridge verso la GUI.
 
 use crate::archive_wfo::{
-    ArchiveOverview, HistoricalRaceRecord, SyncProgress, WfoConfig, WfoResult, WfoRunRecord,
+    ArchiveOverview, AutobetOutcome, AutobetRequest, HistoricalRaceRecord, SyncProgress, WfoConfig,
+    WfoResult, WfoRunRecord, WfoUiSettings,
 };
 use crate::domain::{
     DbFilter, DbStatsSummary, Discipline, HorsePrestazioniBundle, MeetingSummary, ParsedRaceResult,
@@ -195,6 +196,12 @@ pub enum GuiCommand {
     RunWfo {
         config: WfoConfig,
     },
+    SaveWfoSettings {
+        settings: WfoUiSettings,
+    },
+    LaunchSnaiAutobet {
+        request: AutobetRequest,
+    },
     ResetWfo,
     ApplyParamsToToday {
         params: ModelParams,
@@ -241,6 +248,10 @@ pub enum GuiEvent {
         history: Vec<WfoRunRecord>,
         latest: Option<WfoResult>,
         active_params: ModelParams,
+        saved_settings: Option<WfoUiSettings>,
+    },
+    AutobetFinished {
+        outcome: AutobetOutcome,
     },
     WfoReset {
         active_params: ModelParams,
@@ -339,4 +350,6 @@ pub trait BackendDllApi: Send + Sync {
     fn storage_stats_summary(&self) -> Result<DbStatsSummary>;
     /// Legge la panoramica dell'archivio storico nell'intervallo di date richiesto.
     fn storage_archive_overview(&self, from_date: &str, to_date: &str) -> Result<ArchiveOverview>;
+    /// Apre il browser su `https://www.snai.it/ippica`, inserisce le selezioni nella schedina e lascia il gioco all'utente.
+    fn autobet_launch_snai(&self, req: &AutobetRequest) -> Result<AutobetOutcome>;
 }

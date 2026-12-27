@@ -55,8 +55,8 @@ fn main() -> Result<()> {
                             let (dates, races, evaluation) = orchestrator::load_date_predictions(api_bg.as_ref(), &date, &DbFilter::default(), &params)?;
                             let upcoming = orchestrator::load_upcoming_predictions(api_bg.as_ref(), &today_bg, &DbFilter::default(), &params)?;
                             let _ = evt_tx.send(GuiEvent::DataLoaded { date, dates, races, upcoming, evaluation, active_params: params });
-                            let (history, latest, active_params) = orchestrator::load_wfo_state(api_bg.as_ref());
-                            let _ = evt_tx.send(GuiEvent::WfoHistoryLoaded { history, latest, active_params });
+                            let (history, latest, active_params, saved_settings) = orchestrator::load_wfo_state(api_bg.as_ref());
+                            let _ = evt_tx.send(GuiEvent::WfoHistoryLoaded { history, latest, active_params, saved_settings });
                             Ok(())
                         }
                         GuiCommand::SyncFast { params, .. } => {
@@ -97,6 +97,15 @@ fn main() -> Result<()> {
                                 api_bg.as_ref(), &config, false, pause_flag.as_ref(), stop_flag.as_ref(), &send_prog,
                             )?;
                             let _ = evt_tx.send(GuiEvent::WfoFinished { result, history });
+                            Ok(())
+                        }
+                        GuiCommand::SaveWfoSettings { settings } => {
+                            orchestrator::save_wfo_settings(api_bg.as_ref(), &settings)?;
+                            Ok(())
+                        }
+                        GuiCommand::LaunchSnaiAutobet { request } => {
+                            let outcome = orchestrator::launch_snai_autobet(api_bg.as_ref(), &request, &send_prog)?;
+                            let _ = evt_tx.send(GuiEvent::AutobetFinished { outcome });
                             Ok(())
                         }
                         GuiCommand::ResetWfo => {
@@ -183,6 +192,7 @@ fn main() -> Result<()> {
                 stake_eur: a.stake,
                 today_date: today,
                 scope: a.scope.to_scope(),
+                country: None,
                 discipline: a.disciplina.to_disc(),
                 use_tote_odds_if_missing: true,
                 only_value_bets: a.only_value_bets,

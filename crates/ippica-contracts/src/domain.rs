@@ -372,3 +372,104 @@ pub struct DbStatsSummary {
     pub mean_brier_score: Option<f64>,
     pub dates: Vec<String>,
 }
+
+/// Restituisce il nome del paese (stile `snai.it`) a partire da `track_code` e `is_foreign`.
+pub fn country_from_track_code(track_code: &str, is_foreign: bool) -> &'static str {
+    if !is_foreign {
+        return "ITALIA";
+    }
+    let code = track_code.trim().to_ascii_uppercase();
+    let pfx: String = code.chars().take(2).collect();
+    match pfx.as_str() {
+        "IT" => "ITALIA",
+        "FR" | "YA" => "FRANCIA",
+        "UK" | "GB" | "WA" => "REGNO UNITO",
+        "IE" => "IRLANDA",
+        "US" => "STATI UNITI",
+        "SE" => "SVEZIA",
+        "DE" => "GERMANIA",
+        "AU" => "AUSTRALIA",
+        "NZ" => "NUOVA ZELANDA",
+        "ZA" | "SA" => "SUDAFRICA",
+        "ES" => "SPAGNA",
+        "KR" => "COREA DEL SUD",
+        "MY" => "MALESIA",
+        "NO" => "NORVEGIA",
+        "FI" => "FINLANDIA",
+        "DK" => "DANIMARCA",
+        "BE" => "BELGIO",
+        "NL" => "PAESI BASSI",
+        "CH" => "SVIZZERA",
+        "AT" => "AUSTRIA",
+        "CA" => "CANADA",
+        "AR" => "ARGENTINA",
+        "CL" => "CILE",
+        "UY" => "URUGUAY",
+        "BR" => "BRASILE",
+        "JP" => "GIAPPONE",
+        "HK" => "HONG KONG",
+        "AE" => "EMIRATI ARABI",
+        "PL" => "POLONIA",
+        _ => "ALTRO",
+    }
+}
+
+/// Restituisce l'elenco ordinato dei paesi principali per i menu a tendina della GUI.
+pub fn known_countries() -> &'static [&'static str] {
+    &[
+        "ITALIA",
+        "ARGENTINA",
+        "AUSTRALIA",
+        "AUSTRIA",
+        "BELGIO",
+        "BRASILE",
+        "CANADA",
+        "CILE",
+        "COREA DEL SUD",
+        "DANIMARCA",
+        "EMIRATI ARABI",
+        "FINLANDIA",
+        "FRANCIA",
+        "GERMANIA",
+        "GIAPPONE",
+        "HONG KONG",
+        "IRLANDA",
+        "MALESIA",
+        "NORVEGIA",
+        "NUOVA ZELANDA",
+        "PAESI BASSI",
+        "POLONIA",
+        "REGNO UNITO",
+        "SPAGNA",
+        "STATI UNITI",
+        "SUDAFRICA",
+        "SVEZIA",
+        "SVIZZERA",
+        "URUGUAY",
+        "ALTRO",
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Verifica la mappatura dei prefissi `track_code` verso i nomi paese stile `snai.it`.
+    #[test]
+    fn test_country_from_track_code() {
+        assert_eq!(country_from_track_code("IT11", false), "ITALIA");
+        assert_eq!(country_from_track_code("FRVNT", true), "FRANCIA");
+        assert_eq!(country_from_track_code("YA", true), "FRANCIA");
+        assert_eq!(country_from_track_code("GBHEG", true), "REGNO UNITO");
+        assert_eq!(country_from_track_code("WA", true), "REGNO UNITO");
+        assert_eq!(country_from_track_code("IELEG", true), "IRLANDA");
+        assert_eq!(country_from_track_code("USHBG", true), "STATI UNITI");
+        assert_eq!(country_from_track_code("SEORT", true), "SVEZIA");
+        assert_eq!(country_from_track_code("ZATUG", true), "SUDAFRICA");
+        assert_eq!(country_from_track_code("SA01", true), "SUDAFRICA");
+        assert_eq!(country_from_track_code("AUGRG", true), "AUSTRALIA");
+        assert_eq!(country_from_track_code("ESDOG", true), "SPAGNA");
+        assert_eq!(country_from_track_code("KRBUG", true), "COREA DEL SUD");
+        assert_eq!(country_from_track_code("XX99", true), "ALTRO");
+    }
+}

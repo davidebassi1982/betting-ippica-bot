@@ -2,12 +2,12 @@
 
 use anyhow::{anyhow, Context, Result};
 use ippica_contracts::{
-    read_ffi_buffer, ArchiveOverview, BackendDllApi, DbFilter, DbStatsSummary, EvaluationSummary,
-    FfiBuffer, GuiHostBridge, GuiRunFn, HistoricalRaceRecord, HorsePrestazioniBundle,
-    HttpBatchRequest, HttpFetchItem, MeetingSummary, ModelParams, ParseIndexRequest,
-    ParseMeetingRequest, ParsePrestazioniRequest, ParseStatisticheRequest, ParsedRaceResult,
-    PersonStatsBundle, RaceContext, RaceDetail, RacePrediction, SyncProgress, WfoConfig,
-    WfoControlFfi, WfoResult,
+    read_ffi_buffer, ArchiveOverview, AutobetOutcome, AutobetRequest, BackendDllApi, DbFilter,
+    DbStatsSummary, EvaluationSummary, FfiBuffer, GuiHostBridge, GuiRunFn, HistoricalRaceRecord,
+    HorsePrestazioniBundle, HttpBatchRequest, HttpFetchItem, MeetingSummary, ModelParams,
+    ParseIndexRequest, ParseMeetingRequest, ParsePrestazioniRequest, ParseStatisticheRequest,
+    ParsedRaceResult, PersonStatsBundle, RaceContext, RaceDetail, RacePrediction, SyncProgress,
+    WfoConfig, WfoControlFfi, WfoResult,
 };
 use libloading::Library;
 use serde::Serialize;
@@ -47,6 +47,7 @@ pub struct LoadedBackends {
     _parser_lib: Library,
     _storage_lib: Library,
     _quant_lib: Library,
+    _autobet_lib: Library,
     http_fetch_batch_fn: FfiCallFn,
     http_free_fn: FfiFreeFn,
     parse_partenti_index_fn: FfiCallFn,
@@ -63,6 +64,8 @@ pub struct LoadedBackends {
     quant_wfo_fn: FfiCallFn,
     quant_wfo_ctrl_fn: FfiWfoCtrlFn,
     quant_free_fn: FfiFreeFn,
+    autobet_launch_fn: FfiCallFn,
+    autobet_free_fn: FfiFreeFn,
 }
 
 /// Restituisce la directory in cui cercare le DLL (stessa cartella dell'eseguibile).
@@ -101,12 +104,13 @@ fn call_json<Req: Serialize, Res: serde::de::DeserializeOwned>(
 }
 
 impl LoadedBackends {
-    /// Carica tutte e 4 le DLL backend (`http`, `parser`, `storage`, `quant`) e apre SQLite.
+    /// Carica tutte e 5 le DLL backend (`http`, `parser`, `storage`, `quant`, `autobet`) e apre SQLite.
     pub fn load_and_open(db_path: &Path) -> Result<Self> {
         let http_lib = load_lib("ippica_http.dll")?;
         let parser_lib = load_lib("ippica_parser.dll")?;
         let storage_lib = load_lib("ippica_storage.dll")?;
         let quant_lib = load_lib("ippica_quant.dll")?;
+        let autobet_lib = load_lib("ippica_autobet.dll")?;
 
         let api = Self {
             http_fetch_batch_fn: load_sym(&http_lib, b"ippica_http_fetch_batch\0")?,
@@ -125,10 +129,13 @@ impl LoadedBackends {
             quant_wfo_fn: load_sym(&quant_lib, b"ippica_quant_run_wfo\0")?,
             quant_wfo_ctrl_fn: load_sym(&quant_lib, b"ippica_quant_run_wfo_controlled\0")?,
             quant_free_fn: load_sym(&quant_lib, b"ippica_quant_free\0")?,
+            autobet_launch_fn: load_sym(&autobet_lib, b"ippica_autobet_launch_snai\0")?,
+            autobet_free_fn: load_sym(&autobet_lib, b"ippica_autobet_free\0")?,
             _http_lib: http_lib,
             _parser_lib: parser_lib,
             _storage_lib: storage_lib,
             _quant_lib: quant_lib,
+            _autobet_lib: autobet_lib,
         };
         api.storage_call("open", json!({ "path": db_path.to_string_lossy() }))?;
         Ok(api)
@@ -215,6 +222,10 @@ impl BackendDllApi for LoadedBackends {
     fn storage_archive_overview(&self, from_date: &str, to_date: &str) -> Result<ArchiveOverview> {
         let v = self.storage_call("get_archive_overview", json!({ "from_date": from_date, "to_date": to_date }))?;
         Ok(serde_json::from_value(v)?)
+    }
+    /// Delega l'apertura del browser e la precompilazione schedina SNAI a `ippica_autobet.dll`.
+    fn autobet_launch_snai(&self, req: &AutobetRequest) -> Result<AutobetOutcome> {
+        call_json(self.autobet_launch_fn, self.autobet_free_fn, req)
     }
 }
 

@@ -133,6 +133,27 @@ fn parse_corsa_header(
     (race_name, prize, dist, track_type, going)
 }
 
+/// Crea uno slug sicuro e deterministico per cavalli esteri privi di link `/prestazioni/`.
+fn fallback_horse_id(name: &str, saddle: Option<u32>) -> String {
+    let mut slug = String::with_capacity(name.len());
+    let mut prev_us = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_us = false;
+        } else if !prev_us && !slug.is_empty() {
+            slug.push('_');
+            prev_us = true;
+        }
+    }
+    let slug = slug.trim_matches('_');
+    if slug.is_empty() {
+        format!("ext_{}", saddle.unwrap_or(0))
+    } else {
+        format!("ext_{slug}")
+    }
+}
+
 /// Estrae tutti i campi del singolo cavallo partente dal blocco `.list-group-item-condensed`.
 fn parse_runner(item: &ElementRef<'_>, base: &Url) -> Option<RunnerEntry> {
     static HORSE_RE: OnceLock<Regex> = OnceLock::new();
@@ -141,25 +162,9 @@ fn parse_runner(item: &ElementRef<'_>, base: &Url) -> Option<RunnerEntry> {
     let pedigree_re = PEDIGREE_RE
         .get_or_init(|| Regex::new(r"([A-Za-z0-9'’\-\. ]+?)\s+e\s+([A-Za-z0-9'’\-\. ]+)").unwrap());
 
-    let h_link = item.select(&Selector::parse("a[href*='/prestazioni/']").unwrap()).next()?;
-    let prestazioni_url = resolve_href(base, h_link.value().attr("href")?)?;
-    let horse_id = horse_re.captures(&prestazioni_url)?[2].to_string();
     let span_sel = Selector::parse("span").unwrap();
     let small_sel = Selector::parse("small").unwrap();
     let span_title_sel = Selector::parse("span[title]").unwrap();
-
-    let horse_name = h_link
-        .select(&span_sel)
-        .find(|s| !s.value().classes().any(|c| c == "tag"))
-        .map(|s| elem_text(&s))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| horse_id.clone());
-    let horse_bio_code = h_link
-        .select(&Selector::parse("span.tag-info-cavallo").unwrap())
-        .next()
-        .map(|s| elem_text(&s))
-        .filter(|s| !s.is_empty());
-    let (sex, coat, age) = horse_bio_code.as_deref().map(parse_bio_code).unwrap_or((None, None, None));
 
     let (mut draw_stall, mut saddle_number, mut is_scratched) = (None, None, false);
     if let Some(h4) = item.select(&Selector::parse("h4.title.is-4").unwrap()).next() {
@@ -202,6 +207,56 @@ fn parse_runner(item: &ElementRef<'_>, base: &Url) -> Option<RunnerEntry> {
         }).filter(|&q| q >= 1.0);
     }
 
+    let weight_kg = item.select(&Selector::parse("span.tag-peso").unwrap()).next().and_then(|s| parse_it_number(&elem_text(&s)));
+
+    let (horse_id, horse_name, horse_bio_code, prestazioni_url) =
+        if let Some(h_link) = item.select(&Selector::parse("a[href*='/prestazioni/']").unwrap()).next() {
+            let p_url = h_link.value().attr("href").and_then(|h| resolve_href(base, h))?;
+            let hid = horse_re.captures(&p_url)?[2].to_string();
+            let hname = h_link
+                .select(&span_sel)
+                .find(|s| !s.value().classes().any(|c| c == "tag"))
+                .map(|s| elem_text(&s))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| hid.clone());
+            let bio = h_link
+                .select(&Selector::parse("span.tag-info-cavallo").unwrap())
+                .next()
+                .map(|s| elem_text(&s))
+                .filter(|s| !s.is_empty());
+            (hid, hname, bio, Some(p_url))
+        } else {
+            let fb_sel = Selector::parse("h5, strong, a.has-text-weight-bold, p.title").unwrap();
+            let mut hname = item
+                .select(&fb_sel)
+                .map(|e| elem_text(&e))
+                .find(|s| !s.is_empty() && s.len() <= 64);
+            if hname.is_none() {
+                hname = item
+                    .select(&span_sel)
+                    .find(|s| {
+                        !s.value().classes().any(|c| c == "tag")
+                            && s.value().attr("title").is_none()
+                            && !s.ancestors().any(|a| {
+                                a.value().as_element().map(|el| el.name() == "h4").unwrap_or(false)
+                            })
+                    })
+                    .map(|s| elem_text(&s))
+                    .filter(|s| !s.is_empty() && s.len() <= 64);
+            }
+            let hname = hname?;
+            if saddle_number.is_none() && odds_current.is_none() && weight_kg.is_none() && rating_current.is_none() {
+                return None;
+            }
+            let bio = item
+                .select(&Selector::parse("span.tag-info-cavallo").unwrap())
+                .next()
+                .map(|s| elem_text(&s))
+                .filter(|s| !s.is_empty());
+            (fallback_horse_id(&hname, saddle_number), hname, bio, None)
+        };
+    let (sex, coat, age) = horse_bio_code.as_deref().map(parse_bio_code).unwrap_or((None, None, None));
+
     let (dj_name, dj_role, dj_slug, dj_url) = extract_person(
         item, base,
         &Selector::parse("a[href*='/statistiche/driver/'], a[href*='/statistiche/fantino/']").unwrap(),
@@ -232,10 +287,10 @@ fn parse_runner(item: &ElementRef<'_>, base: &Url) -> Option<RunnerEntry> {
 
     Some(RunnerEntry {
         horse_id, horse_name, horse_bio_code, sex, coat, age,
-        prestazioni_url: Some(prestazioni_url), saddle_number, draw_stall, is_scratched,
+        prestazioni_url, saddle_number, draw_stall, is_scratched,
         recent_form_code: item.select(&Selector::parse("p[title='ultime 3 prestazioni']").unwrap()).next().map(|p| elem_text(&p)).filter(|s| !s.is_empty()),
         entry_distance_m: item.select(&Selector::parse("span.tag-distanza").unwrap()).next().and_then(|s| parse_it_number(&elem_text(&s))).map(|v| v.round() as u32),
-        weight_kg: item.select(&Selector::parse("span.tag-peso").unwrap()).next().and_then(|s| parse_it_number(&elem_text(&s))),
+        weight_kg,
         equipment: item.select(&Selector::parse("span.tag-finimenti").unwrap()).next().map(|s| elem_text(&s)).filter(|s| !s.is_empty()),
         rating_current, rating_prev, rpr_rating, odds_current, odds_opening,
         driver_jockey_name: dj_name, driver_jockey_role: dj_role, driver_jockey_slug: dj_slug, driver_jockey_url: dj_url,
@@ -353,5 +408,36 @@ mod tests {
         assert_eq!(races[0].runners[0].odds_current, Some(2.75));
         assert_eq!(races[0].runners[0].odds_opening, Some(3.0));
         assert!(races[0].runners[1].is_scratched);
+    }
+
+    /// Verifica che i partenti galoppo esteri privi di link `/prestazioni/` vengano comunque acquisiti.
+    #[test]
+    fn test_parse_foreign_galoppo_runner_without_prestazioni_link() {
+        let html = r#"<html><body>
+          <div class="list-group-item list-group-item-corsa">
+            <a href="https://ippica.snai.it/partenti/esteri/G/AUGRG/2026-12-27/1?signature=x">Corsa 1 delle 5:50</a>
+            <h4 class="title is-5">GERALDTON OPENER <small>- Euro 15.000 - Metri 1200</small></h4>
+          </div>
+          <div class="list-group-item list-group-item-condensed">
+            <h4 class="title is-4">3</h4>
+            <strong>STAR DANCER</strong>
+            <span class="tag tag-peso">57,5</span>
+            <span class="tag tag-quota-fissa">4,50</span>
+          </div>
+        </body></html>"#;
+        let m = MeetingSummary {
+            section: "oggi".into(), meeting_date: "2026-12-27".into(), track_code: "AUGRG".into(),
+            track_name: "Geraldton".into(), discipline: Discipline::Galoppo, is_foreign: true,
+            url: "https://ippica.snai.it/partenti/esteri/G/AUGRG/2026-12-27".into(), pdf_url: None, races: vec![],
+        };
+        let races = parse_meeting_partenti_page(html, "https://ippica.snai.it", &m).unwrap();
+        assert_eq!(races.len(), 1);
+        assert_eq!(races[0].runners.len(), 1);
+        let r = &races[0].runners[0];
+        assert_eq!(r.horse_name, "STAR DANCER");
+        assert_eq!(r.horse_id, "ext_star_dancer");
+        assert_eq!(r.saddle_number, Some(3));
+        assert_eq!(r.odds_current, Some(4.5));
+        assert!(r.prestazioni_url.is_none());
     }
 }

@@ -2157,6 +2157,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 
 [[package]]
+name = "ippica-autobet"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "ippica-contracts",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ippica-contracts"
 version = "0.2.0"
 dependencies = [

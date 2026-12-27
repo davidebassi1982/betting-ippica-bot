@@ -3,10 +3,10 @@
 use anyhow::Result;
 use chrono::{Local, Utc};
 use ippica_contracts::{
-    ArchiveOverview, BackendDllApi, DbFilter, Discipline, EvaluationSummary,
-    HistoricalRaceRecord, HttpBatchRequest, ModelParams, ParseIndexRequest, ParseMeetingRequest,
-    ParsePrestazioniRequest, ParseStatisticheRequest, PersonKey, RacePrediction, ScopeKind,
-    SyncProgress, WfoConfig, WfoResult, WfoRunRecord,
+    ArchiveOverview, AutobetOutcome, AutobetRequest, BackendDllApi, DbFilter, Discipline,
+    EvaluationSummary, HistoricalRaceRecord, HttpBatchRequest, ModelParams, ParseIndexRequest,
+    ParseMeetingRequest, ParsePrestazioniRequest, ParseStatisticheRequest, PersonKey,
+    RacePrediction, ScopeKind, SyncProgress, WfoConfig, WfoResult, WfoRunRecord, WfoUiSettings,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
@@ -341,7 +341,7 @@ pub fn run_wfo_and_persist(
         message: "Caricamento corse storiche da SQLite...".into(),
     });
     let raw = api.storage_call("load_historical_races", json!({
-        "scope": config.scope, "discipline": config.discipline,
+        "scope": config.scope, "discipline": config.discipline, "country": config.country,
         "from_date": config.start_date, "to_date": config.today_date
     }))?;
     let races: Vec<HistoricalRaceRecord> = serde_json::from_value(raw)?;
@@ -356,14 +356,42 @@ pub fn run_wfo_and_persist(
     Ok((result, history))
 }
 
-/// Carica la storia dei run WFO e l'ultimo risultato salvato insieme ai parametri attivi odierni.
-pub fn load_wfo_state(api: &dyn BackendDllApi) -> (Vec<WfoRunRecord>, Option<WfoResult>, ModelParams) {
+/// Carica la storia dei run WFO, l'ultimo risultato salvato, i pesi attivi e gli iperparametri GUI.
+pub fn load_wfo_state(api: &dyn BackendDllApi) -> (Vec<WfoRunRecord>, Option<WfoResult>, ModelParams, Option<WfoUiSettings>) {
     let history = api.storage_call("list_wfo_runs", json!({}))
         .ok().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
     let latest = api.storage_call("load_latest_wfo_result", json!({}))
         .ok().and_then(|v| serde_json::from_value(v).ok()).flatten();
     let active = load_active_params(api);
-    (history, latest, active)
+    let saved_settings = api.storage_call("load_wfo_settings", json!({}))
+        .ok().and_then(|v| serde_json::from_value(v).ok()).flatten();
+    (history, latest, active, saved_settings)
+}
+
+/// Salva in modo persistente gli iperparametri WFO inseriti dall'utente nella GUI.
+pub fn save_wfo_settings(api: &dyn BackendDllApi, settings: &WfoUiSettings) -> Result<()> {
+    let now = Utc::now().to_rfc3339();
+    api.storage_call("save_wfo_settings", json!({ "settings": settings, "now_iso": now }))?;
+    Ok(())
+}
+
+/// Apre il browser su `https://www.snai.it/ippica` e precompila la schedina lasciando login e invio all'utente.
+pub fn launch_snai_autobet(
+    api: &dyn BackendDllApi,
+    req: &AutobetRequest,
+    progress: &dyn Fn(SyncProgress),
+) -> Result<AutobetOutcome> {
+    progress(SyncProgress {
+        stage: "autobet".into(),
+        done: 0,
+        total: req.selections.len().max(1),
+        message: format!(
+            "Apertura browser su snai.it/ippica e inserimento di {} puntate (stake €{:.0})...",
+            req.selections.len(),
+            req.stake_eur.round().max(1.0)
+        ),
+    });
+    api.autobet_launch_snai(req)
 }
 
 /// Utility helper per convertire `ScopeKind` nei comandi CLI.

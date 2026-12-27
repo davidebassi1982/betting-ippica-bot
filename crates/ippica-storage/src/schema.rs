@@ -1,7 +1,7 @@
 //! Schema SQLite completo (11 tabelle), migrazioni retrocompatibili, reset e configurazioni modello.
 
 use anyhow::{Context, Result};
-use ippica_contracts::ModelParams;
+use ippica_contracts::{ModelParams, WfoUiSettings};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
@@ -199,11 +199,11 @@ pub fn reset_database(conn: &mut Connection) -> Result<()> {
     Ok(())
 }
 
-/// Ripristina lo storico dei run WFO e i parametri `active_today` lasciando intatto l'archivio corse.
+/// Ripristina lo storico dei run WFO e i parametri `active_today`/`wfo_ui_settings` lasciando intatto l'archivio corse.
 pub fn reset_wfo_state(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction()?;
     tx.execute("DELETE FROM wfo_runs", [])?;
-    tx.execute("DELETE FROM model_configs WHERE name = 'active_today'", [])?;
+    tx.execute("DELETE FROM model_configs WHERE name IN ('active_today', 'wfo_ui_settings')", [])?;
     tx.commit()?;
     Ok(())
 }
@@ -236,5 +236,68 @@ pub fn load_model_params(conn: &Connection, name: &str) -> Result<Option<ModelPa
     match raw {
         Some(s) => Ok(Some(serde_json::from_str(&s)?)),
         None => Ok(None),
+    }
+}
+
+/// Salva in modo persistente gli iperparametri WFO della GUI nella tabella `model_configs`.
+pub fn save_wfo_settings(
+    conn: &Connection,
+    settings: &WfoUiSettings,
+    now_iso: &str,
+) -> Result<()> {
+    let json = serde_json::to_string(settings)?;
+    conn.execute(
+        "INSERT INTO model_configs (name, params_json, updated_at) VALUES ('wfo_ui_settings', ?1, ?2)
+         ON CONFLICT(name) DO UPDATE SET params_json = excluded.params_json, updated_at = excluded.updated_at",
+        params![json, now_iso],
+    )?;
+    Ok(())
+}
+
+/// Carica gli iperparametri WFO salvati dalla GUI, restituendo `None` se non ancora presenti.
+pub fn load_wfo_settings(conn: &Connection) -> Result<Option<WfoUiSettings>> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT params_json FROM model_configs WHERE name = 'wfo_ui_settings'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match raw {
+        Some(s) => Ok(Some(serde_json::from_str(&s)?)),
+        None => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ippica_contracts::{Discipline, ScopeKind, WfoModelKind};
+
+    /// Verifica persistenza e reset di Backtest, Test, Stake, Epoche e flag linea EV in SQLite.
+    #[test]
+    fn test_wfo_settings_roundtrip() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        assert!(load_wfo_settings(&conn).unwrap().is_none());
+        let saved = WfoUiSettings {
+            backtest_window_days: 45,
+            prediction_window_days: 12,
+            stake_eur: 25.0,
+            nn_epochs: 180,
+            start_date: Some("2026-09-01".into()),
+            model_kind: WfoModelKind::NeuralGpu,
+            scope: ScopeKind::Italia,
+            country: Some("ITALIA".into()),
+            discipline: Some(Discipline::Trotto),
+            only_value_bets: true,
+            show_ev_line: false,
+        };
+        save_wfo_settings(&conn, &saved, "2026-12-27T22:50:00Z").unwrap();
+        let loaded = load_wfo_settings(&conn).unwrap().unwrap();
+        assert_eq!(loaded, saved);
+        assert!(!loaded.show_ev_line);
+        reset_wfo_state(&mut conn).unwrap();
+        assert!(load_wfo_settings(&conn).unwrap().is_none());
     }
 }

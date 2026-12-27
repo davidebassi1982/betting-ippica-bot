@@ -4,23 +4,25 @@ use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, S
 use ippica_contracts::WfoResult;
 
 /// Disegna il pannello grafico superiore (Equity Curve €) e il grafico inferiore commutabile (Drawdown / P&L per Fold).
-pub fn render_wfo_charts(ui: &mut egui::Ui, res: &WfoResult, chart_mode: &mut u8) {
-    draw_equity_curve(ui, res);
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
+pub fn render_wfo_charts(ui: &mut egui::Ui, res: &WfoResult, chart_mode: &mut u8, show_ev_line: &mut bool) {
+    ui.horizontal_wrapped(|ui| {
+        ui.checkbox(show_ev_line, "Mostra linea Atteso (EV)");
+        ui.separator();
         ui.label(RichText::new("Vista secondaria:").size(12.0).color(Color32::GRAY));
         ui.selectable_value(chart_mode, 0, "Underwater Drawdown €");
         ui.selectable_value(chart_mode, 1, "P&L per Fold €");
     });
+    draw_equity_curve(ui, res, *show_ev_line);
+    ui.add_space(4.0);
     if *chart_mode == 0 {
         draw_drawdown_chart(ui, res);
     } else {
-        draw_fold_pnl_bars(ui, res);
+        draw_fold_pnl_bars(ui, res, *show_ev_line);
     }
 }
 
 /// Disegna la curva dei guadagni cumulati con linea €0, High-Water Mark, tacche fold e tooltip hover.
-fn draw_equity_curve(ui: &mut egui::Ui, res: &WfoResult) {
+fn draw_equity_curve(ui: &mut egui::Ui, res: &WfoResult, show_ev: bool) {
     let desired = Vec2::new(ui.available_width().max(320.0), 185.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::hover());
     let painter = ui.painter_at(rect);
@@ -38,8 +40,12 @@ fn draw_equity_curve(ui: &mut egui::Ui, res: &WfoResult) {
     let mut y_min = 0.0_f64;
     let mut y_max = 0.0_f64;
     for p in pts {
-        y_min = y_min.min(p.cum_profit_eur).min(p.cum_expected_profit_eur);
-        y_max = y_max.max(p.high_water_eur).max(p.cum_profit_eur).max(p.cum_expected_profit_eur);
+        y_min = y_min.min(p.cum_profit_eur);
+        y_max = y_max.max(p.high_water_eur).max(p.cum_profit_eur);
+        if show_ev {
+            y_min = y_min.min(p.cum_expected_profit_eur);
+            y_max = y_max.max(p.cum_expected_profit_eur);
+        }
     }
     if (y_max - y_min).abs() < 1e-6 { y_max += 10.0; y_min -= 10.0; }
     let margin = (y_max - y_min) * 0.08;
@@ -75,15 +81,22 @@ fn draw_equity_curve(ui: &mut egui::Ui, res: &WfoResult) {
     }
 
     let eq_line: Vec<Pos2> = pts.iter().enumerate().map(|(i, p)| Pos2::new(map_x(i), map_y(p.cum_profit_eur))).collect();
-    let exp_line: Vec<Pos2> = pts.iter().enumerate().map(|(i, p)| Pos2::new(map_x(i), map_y(p.cum_expected_profit_eur))).collect();
     let hwm_line: Vec<Pos2> = pts.iter().enumerate().map(|(i, p)| Pos2::new(map_x(i), map_y(p.high_water_eur))).collect();
     let eq_col = if pts.last().unwrap().cum_profit_eur >= 0.0 { Color32::from_rgb(66, 214, 130) } else { Color32::from_rgb(245, 98, 98) };
     let exp_col = Color32::from_rgb(80, 190, 255);
     painter.add(egui::Shape::line(hwm_line, Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(245, 198, 70, 130))));
-    painter.add(egui::Shape::line(exp_line, Stroke::new(1.8_f32, exp_col)));
+    if show_ev {
+        let exp_line: Vec<Pos2> = pts.iter().enumerate().map(|(i, p)| Pos2::new(map_x(i), map_y(p.cum_expected_profit_eur))).collect();
+        painter.add(egui::Shape::line(exp_line, Stroke::new(1.8_f32, exp_col)));
+    }
     painter.add(egui::Shape::line(eq_line.clone(), Stroke::new(2.0_f32, eq_col)));
 
-    painter.text(Pos2::new(plot.left() + 4.0, rect.top() + 8.0), Align2::LEFT_CENTER, "Equity Reale € (verde/rossa) | Atteso EV € (azzurro) | HWM (oro)", FontId::proportional(11.0), Color32::LIGHT_GRAY);
+    let legend = if show_ev {
+        "Equity Reale € (verde/rossa) | Atteso EV € (azzurro) | HWM (oro)"
+    } else {
+        "Equity Reale € (verde/rossa) | HWM (oro)"
+    };
+    painter.text(Pos2::new(plot.left() + 4.0, rect.top() + 8.0), Align2::LEFT_CENTER, legend, FontId::proportional(11.0), Color32::LIGHT_GRAY);
     painter.text(Pos2::new(plot.left(), rect.bottom() - 8.0), Align2::LEFT_CENTER, &pts.first().unwrap().date, FontId::monospace(10.0), Color32::GRAY);
     painter.text(Pos2::new(plot.right(), rect.bottom() - 8.0), Align2::RIGHT_CENTER, &pts.last().unwrap().date, FontId::monospace(10.0), Color32::GRAY);
 
@@ -95,16 +108,26 @@ fn draw_equity_curve(ui: &mut egui::Ui, res: &WfoResult) {
             let p = &pts[idx];
             let px = map_x(idx);
             let py = map_y(p.cum_profit_eur);
-            let pe = map_y(p.cum_expected_profit_eur);
             painter.line_segment([Pos2::new(px, plot.top()), Pos2::new(px, plot.bottom())], Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(200, 220, 255, 140)));
-            painter.circle_filled(Pos2::new(px, pe), 3.5, exp_col);
+            if show_ev {
+                let pe = map_y(p.cum_expected_profit_eur);
+                painter.circle_filled(Pos2::new(px, pe), 3.5, exp_col);
+            }
             painter.circle_filled(Pos2::new(px, py), 4.0, eq_col);
-            let delta_cum = p.cum_profit_eur - p.cum_expected_profit_eur;
-            let tip = format!(
-                "{} (Fold #{})\nCum. Reale: {:+.2} € | Atteso EV: {:+.2} €\nDelta (R-A): {:+.2} €\nGiorno: {:+.2} € | EV: {:+.2} € ({}/{} win)\nDrawdown: -{:.2} €",
-                p.date, p.fold_index + 1, p.cum_profit_eur, p.cum_expected_profit_eur, delta_cum,
-                p.daily_profit_eur, p.daily_expected_profit_eur, p.daily_wins, p.daily_bets, p.drawdown_eur
-            );
+            let tip = if show_ev {
+                let delta_cum = p.cum_profit_eur - p.cum_expected_profit_eur;
+                format!(
+                    "{} (Fold #{})\nCum. Reale: {:+.2} € | Atteso EV: {:+.2} €\nDelta (R-A): {:+.2} €\nGiorno: {:+.2} € | EV: {:+.2} € ({}/{} win)\nDrawdown: -{:.2} €",
+                    p.date, p.fold_index + 1, p.cum_profit_eur, p.cum_expected_profit_eur, delta_cum,
+                    p.daily_profit_eur, p.daily_expected_profit_eur, p.daily_wins, p.daily_bets, p.drawdown_eur
+                )
+            } else {
+                format!(
+                    "{} (Fold #{})\nCum. Reale: {:+.2} €\nGiorno: {:+.2} € ({}/{} win)\nDrawdown: -{:.2} €",
+                    p.date, p.fold_index + 1, p.cum_profit_eur,
+                    p.daily_profit_eur, p.daily_wins, p.daily_bets, p.drawdown_eur
+                )
+            };
             egui::show_tooltip_at_pointer(ui.ctx(), ui.layer_id(), egui::Id::new("eq_tip"), |ui| {
                 ui.label(RichText::new(tip).monospace().size(11.0));
             });
@@ -135,8 +158,8 @@ fn draw_drawdown_chart(ui: &mut egui::Ui, res: &WfoResult) {
     painter.add(egui::Shape::line(line, Stroke::new(1.8_f32, Color32::from_rgb(240, 95, 95))));
 }
 
-/// Disegna l'istogramma affiancato dei profitti attesi (EV) e reali per ciascun fold WFO.
-fn draw_fold_pnl_bars(ui: &mut egui::Ui, res: &WfoResult) {
+/// Disegna l'istogramma dei profitti reali e opzionalmente attesi (EV) per ciascun fold WFO.
+fn draw_fold_pnl_bars(ui: &mut egui::Ui, res: &WfoResult, show_ev: bool) {
     let desired = Vec2::new(ui.available_width().max(320.0), 120.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::hover());
     let painter = ui.painter_at(rect);
@@ -148,35 +171,52 @@ fn draw_fold_pnl_bars(ui: &mut egui::Ui, res: &WfoResult) {
     let max_abs = res
         .folds
         .iter()
-        .map(|f| f.profit_eur.abs().max(f.expected_profit_eur.abs()))
+        .map(|f| if show_ev { f.profit_eur.abs().max(f.expected_profit_eur.abs()) } else { f.profit_eur.abs() })
         .fold(0.0_f64, f64::max)
         .max(10.0);
     let y0 = plot.center().y;
-    painter.text(Pos2::new(plot.left() + 4.0, rect.top() + 9.0), Align2::LEFT_CENTER, "P&L per Fold: Atteso EV (azzurro) vs Reale (verde/rosso)", FontId::proportional(10.5), Color32::LIGHT_GRAY);
+    let bar_legend = if show_ev {
+        "P&L per Fold: Atteso EV (azzurro) vs Reale (verde/rosso)"
+    } else {
+        "P&L per Fold: Reale (verde/rosso)"
+    };
+    painter.text(Pos2::new(plot.left() + 4.0, rect.top() + 9.0), Align2::LEFT_CENTER, bar_legend, FontId::proportional(10.5), Color32::LIGHT_GRAY);
     painter.line_segment([Pos2::new(plot.left(), y0), Pos2::new(plot.right(), y0)], Stroke::new(1.0_f32, Color32::GRAY));
 
     let slot_w = plot.width() / res.folds.len() as f32;
-    let bar_w = (slot_w * 0.34).max(3.0).min(24.0);
-    let gap = 2.0_f32;
     for (i, f) in res.folds.iter().enumerate() {
         let cx = plot.left() + (i as f32 + 0.5) * slot_w;
-        let he = ((f.expected_profit_eur.abs() / max_abs) as f32) * (plot.height() * 0.48);
-        let (etop, ebot, ecol) = if f.expected_profit_eur >= 0.0 {
-            (y0 - he, y0, Color32::from_rgb(80, 190, 255))
-        } else {
-            (y0, y0 + he, Color32::from_rgb(230, 145, 70))
-        };
-        let e_rect = Rect::from_min_max(Pos2::new(cx - bar_w - gap * 0.5, etop), Pos2::new(cx - gap * 0.5, ebot));
-        painter.rect_filled(e_rect, 2.0, ecol);
+        if show_ev {
+            let bar_w = (slot_w * 0.34).max(3.0).min(24.0);
+            let gap = 2.0_f32;
+            let he = ((f.expected_profit_eur.abs() / max_abs) as f32) * (plot.height() * 0.48);
+            let (etop, ebot, ecol) = if f.expected_profit_eur >= 0.0 {
+                (y0 - he, y0, Color32::from_rgb(80, 190, 255))
+            } else {
+                (y0, y0 + he, Color32::from_rgb(230, 145, 70))
+            };
+            let e_rect = Rect::from_min_max(Pos2::new(cx - bar_w - gap * 0.5, etop), Pos2::new(cx - gap * 0.5, ebot));
+            painter.rect_filled(e_rect, 2.0, ecol);
 
-        let hr = ((f.profit_eur.abs() / max_abs) as f32) * (plot.height() * 0.48);
-        let (rtop, rbot, rcol) = if f.profit_eur >= 0.0 {
-            (y0 - hr, y0, Color32::from_rgb(66, 214, 130))
+            let hr = ((f.profit_eur.abs() / max_abs) as f32) * (plot.height() * 0.48);
+            let (rtop, rbot, rcol) = if f.profit_eur >= 0.0 {
+                (y0 - hr, y0, Color32::from_rgb(66, 214, 130))
+            } else {
+                (y0, y0 + hr, Color32::from_rgb(245, 98, 98))
+            };
+            let r_rect = Rect::from_min_max(Pos2::new(cx + gap * 0.5, rtop), Pos2::new(cx + bar_w + gap * 0.5, rbot));
+            painter.rect_filled(r_rect, 2.0, rcol);
         } else {
-            (y0, y0 + hr, Color32::from_rgb(245, 98, 98))
-        };
-        let r_rect = Rect::from_min_max(Pos2::new(cx + gap * 0.5, rtop), Pos2::new(cx + bar_w + gap * 0.5, rbot));
-        painter.rect_filled(r_rect, 2.0, rcol);
+            let bar_w = (slot_w * 0.58).max(4.0).min(42.0);
+            let hr = ((f.profit_eur.abs() / max_abs) as f32) * (plot.height() * 0.48);
+            let (rtop, rbot, rcol) = if f.profit_eur >= 0.0 {
+                (y0 - hr, y0, Color32::from_rgb(66, 214, 130))
+            } else {
+                (y0, y0 + hr, Color32::from_rgb(245, 98, 98))
+            };
+            let r_rect = Rect::from_min_max(Pos2::new(cx - bar_w * 0.5, rtop), Pos2::new(cx + bar_w * 0.5, rbot));
+            painter.rect_filled(r_rect, 2.0, rcol);
+        }
 
         painter.text(Pos2::new(cx, rect.bottom() - 9.0), Align2::CENTER_CENTER, format!("F{}", f.fold_index + 1), FontId::monospace(9.5), if f.is_today_window { Color32::GOLD } else { Color32::GRAY });
     }
@@ -185,13 +225,20 @@ fn draw_fold_pnl_bars(ui: &mut egui::Ui, res: &WfoResult) {
         if plot.contains(pointer) {
             let idx = (((pointer.x - plot.left()) / slot_w).floor() as usize).min(res.folds.len() - 1);
             let f = &res.folds[idx];
-            let delta = f.profit_eur - f.expected_profit_eur;
-            let tip = format!(
-                "Fold #{} ({} / {})\nAtteso EV: {:+.2} € ({:+.1}%)\nReale: {:+.2} € ({:+.1}%)\nDelta (R-A): {:+.2} €",
-                f.fold_index + 1, f.test_start, f.test_end,
-                f.expected_profit_eur, f.expected_roi_pct,
-                f.profit_eur, f.roi_pct, delta
-            );
+            let tip = if show_ev {
+                let delta = f.profit_eur - f.expected_profit_eur;
+                format!(
+                    "Fold #{} ({} / {})\nAtteso EV: {:+.2} € ({:+.1}%)\nReale: {:+.2} € ({:+.1}%)\nDelta (R-A): {:+.2} €",
+                    f.fold_index + 1, f.test_start, f.test_end,
+                    f.expected_profit_eur, f.expected_roi_pct,
+                    f.profit_eur, f.roi_pct, delta
+                )
+            } else {
+                format!(
+                    "Fold #{} ({} / {})\nReale: {:+.2} € ({:+.1}%)",
+                    f.fold_index + 1, f.test_start, f.test_end, f.profit_eur, f.roi_pct
+                )
+            };
             egui::show_tooltip_at_pointer(ui.ctx(), ui.layer_id(), egui::Id::new("fold_tip"), |ui| {
                 ui.label(RichText::new(tip).monospace().size(11.0));
             });
