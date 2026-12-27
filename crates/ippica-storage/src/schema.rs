@@ -199,6 +199,15 @@ pub fn reset_database(conn: &mut Connection) -> Result<()> {
     Ok(())
 }
 
+/// Ripristina lo storico dei run WFO e i parametri `active_today` lasciando intatto l'archivio corse.
+pub fn reset_wfo_state(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute("DELETE FROM wfo_runs", [])?;
+    tx.execute("DELETE FROM model_configs WHERE name = 'active_today'", [])?;
+    tx.commit()?;
+    Ok(())
+}
+
 /// Salva o aggiorna una configurazione di parametri del modello (es. `active_today`).
 pub fn save_model_params(
     conn: &Connection,

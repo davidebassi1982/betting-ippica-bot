@@ -32,7 +32,9 @@ enum ActiveTab {
 struct IppicaGuiApp {
     cmd_tx: Sender<GuiCommand>,
     evt_rx: Receiver<GuiEvent>,
+    pause_flag: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
+    wfo_running: bool,
     today_date: String,
     selected_date: String,
     dates: Vec<String>,
@@ -112,7 +114,9 @@ impl IppicaGuiApp {
         let app = Self {
             cmd_tx: bridge.cmd_tx,
             evt_rx: bridge.evt_rx,
+            pause_flag: bridge.pause_flag,
             stop_flag: bridge.stop_flag,
+            wfo_running: false,
             today_date: today.clone(),
             selected_date: today.clone(),
             dates: Vec::new(),
@@ -164,10 +168,22 @@ impl IppicaGuiApp {
         app
     }
 
-    /// Richiede l'arresto immediato della sincronizzazione archivio tramite flag atomico.
+    /// Richiede l'arresto immediato della sincronizzazione o della WFO tramite flag atomico.
     fn trigger_stop(&mut self) {
+        self.pause_flag.store(false, Ordering::SeqCst);
         self.stop_flag.store(true, Ordering::SeqCst);
-        self.status_msg = "Arresto sincronizzazione in corso...".into();
+        self.status_msg = "Arresto operazione in corso...".into();
+    }
+
+    /// Alterna lo stato di pausa / ripresa del motore Walk-Forward Optimization.
+    fn toggle_wfo_pause(&mut self) {
+        let now_paused = !self.pause_flag.load(Ordering::SeqCst);
+        self.pause_flag.store(now_paused, Ordering::SeqCst);
+        self.status_msg = if now_paused {
+            "WFO in pausa — premi Riprendi per continuare.".into()
+        } else {
+            "Ripresa Walk-Forward Optimization in corso...".into()
+        };
     }
 
     /// Elabora tutti gli eventi asincroni ricevuti dal thread orchestratore host.
@@ -222,6 +238,9 @@ impl IppicaGuiApp {
                 GuiEvent::WfoFinished { result, history } => {
                     self.wfo_result = Some(result);
                     self.wfo_history = history;
+                    self.wfo_running = false;
+                    self.pause_flag.store(false, Ordering::SeqCst);
+                    self.stop_flag.store(false, Ordering::SeqCst);
                     self.busy = false;
                     self.progress = None;
                     self.status_msg = "Walk-Forward Optimization completato.".into();
@@ -230,6 +249,24 @@ impl IppicaGuiApp {
                     self.wfo_history = history;
                     if self.wfo_result.is_none() { self.wfo_result = latest; }
                     self.active_params = active_params;
+                }
+                GuiEvent::WfoReset { active_params, message } => {
+                    self.wfo_result = None;
+                    self.wfo_history.clear();
+                    self.wfo_config = WfoConfig {
+                        today_date: self.today_date.clone(),
+                        start_date: detect_contiguous_start(&self.archive_overview.synced_dates)
+                            .or_else(|| self.archive_overview.oldest_race_date.clone()),
+                        ..Default::default()
+                    };
+                    self.wfo_start_input = self.wfo_config.start_date.clone().unwrap_or_default();
+                    self.active_params = active_params;
+                    self.wfo_running = false;
+                    self.pause_flag.store(false, Ordering::SeqCst);
+                    self.stop_flag.store(false, Ordering::SeqCst);
+                    self.busy = false;
+                    self.progress = None;
+                    self.status_msg = message;
                 }
                 GuiEvent::DatabaseReset { overview, message } => {
                     self.archive_overview = overview;
@@ -253,6 +290,9 @@ impl IppicaGuiApp {
                     }
                 }
                 GuiEvent::Error(e) => {
+                    self.wfo_running = false;
+                    self.pause_flag.store(false, Ordering::SeqCst);
+                    self.stop_flag.store(false, Ordering::SeqCst);
                     self.busy = false;
                     self.progress = None;
                     self.status_msg = format!("Errore: {e}");
@@ -296,6 +336,13 @@ impl IppicaGuiApp {
                         }
                     }
                 });
+            let mut top_date = NaiveDate::parse_from_str(&self.selected_date, "%Y-%m-%d")
+                .unwrap_or_else(|_| NaiveDate::parse_from_str(&self.today_date, "%Y-%m-%d").unwrap_or_default());
+            if ui.add(egui_extras::DatePickerButton::new(&mut top_date).id_salt("top_date_picker")).changed() {
+                let iso = top_date.format("%Y-%m-%d").to_string();
+                self.selected_date = iso.clone();
+                let _ = self.cmd_tx.send(GuiCommand::LoadDate { date: iso, params: self.active_params.clone() });
+            }
             if ui.add_enabled(!self.busy, egui::Button::new("Aggiorna Live")).clicked() {
                 self.busy = true;
                 let _ = self.cmd_tx.send(GuiCommand::SyncFast { giorno: "oggi".into(), params: self.active_params.clone() });
@@ -303,6 +350,17 @@ impl IppicaGuiApp {
             if ui.add_enabled(!self.busy, egui::Button::new("Sync Completo")).clicked() {
                 self.busy = true;
                 let _ = self.cmd_tx.send(GuiCommand::SyncFull { giorno: "oggi".into(), params: self.active_params.clone() });
+            }
+            if self.wfo_running {
+                let paused = self.pause_flag.load(Ordering::SeqCst);
+                let (lbl, col) = if paused {
+                    ("Riprendi WFO", Color32::LIGHT_GREEN)
+                } else {
+                    ("Pausa WFO", Color32::GOLD)
+                };
+                if ui.button(RichText::new(lbl).color(col).strong()).clicked() {
+                    self.toggle_wfo_pause();
+                }
             }
             if self.busy && ui.button(RichText::new("STOP").color(Color32::RED).strong()).clicked() {
                 self.trigger_stop();
@@ -323,10 +381,14 @@ impl IppicaGuiApp {
         });
     }
 
-    /// Inoltra un comando dalla tab verso il thread worker gestendo flag di stop e busy.
+    /// Inoltra un comando dalla tab verso il thread worker gestendo flag di pausa, stop e busy.
     fn dispatch_cmd(&mut self, cmd: GuiCommand) {
-        if matches!(cmd, GuiCommand::SyncArchive { .. }) {
+        if matches!(cmd, GuiCommand::SyncArchive { .. } | GuiCommand::RunWfo { .. }) {
+            self.pause_flag.store(false, Ordering::SeqCst);
             self.stop_flag.store(false, Ordering::SeqCst);
+        }
+        if matches!(cmd, GuiCommand::RunWfo { .. }) {
+            self.wfo_running = true;
         }
         if !matches!(cmd, GuiCommand::RefreshArchiveOverview { .. }) {
             self.busy = true;
@@ -382,12 +444,15 @@ impl eframe::App for IppicaGuiApp {
                 if let Some(cmd) = action { self.dispatch_cmd(cmd); }
             }
             ActiveTab::Wfo => {
-                let (action, stop) = tab_wfo::render_wfo_tab(
+                let wfo_paused = self.pause_flag.load(Ordering::SeqCst);
+                let (action, toggle_pause, stop) = tab_wfo::render_wfo_tab(
                     ui, &mut self.wfo_config, &mut self.wfo_start_input,
                     self.wfo_result.as_ref(), &self.wfo_history, &self.archive_overview,
-                    &self.active_params, &mut self.chart_mode, self.busy, &self.today_date,
+                    &self.active_params, &mut self.chart_mode, self.busy,
+                    self.wfo_running, wfo_paused, self.progress.as_ref(), &self.today_date,
                     |u, res, mode| charts::render_wfo_charts(u, res, mode),
                 );
+                if toggle_pause { self.toggle_wfo_pause(); }
                 if stop { self.trigger_stop(); }
                 if let Some(cmd) = action { self.dispatch_cmd(cmd); }
             }

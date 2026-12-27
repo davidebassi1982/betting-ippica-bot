@@ -124,22 +124,59 @@ pub fn compute_race_predictions(ctx: &RaceContext, params: &ModelParams) -> Race
     let speed_z = z_scores(&speed_raw);
     let apt_z = z_scores(&raws.iter().map(|f| f.apt).collect::<Vec<_>>());
     let conn_z = z_scores(&raws.iter().map(|f| f.conn).collect::<Vec<_>>());
-    let scores: Vec<f64> = (0..n_active)
-        .map(|k| w_form * form_z[k] + w_speed * speed_z[k] + w_apt * apt_z[k] + w_conn * conn_z[k])
-        .collect();
-    let stat_probs = if n_active == 1 { vec![1.0] } else { softmax(&scores, params.softmax_temp) };
 
     // Guardia rigorosa: de-vig solo se >= 90% dei partenti attivi ha quota pre-gara
     let odds_vec: Vec<Option<f64>> = raws.iter().map(|f| race.runners[f.idx].odds_current).collect();
     let market_probs = de_vig_odds(&odds_vec, 0.90);
 
-    let final_probs: Vec<f64> = match &market_probs {
-        Some(mp) if w_mkt > 0.0 => {
-            let raw: Vec<f64> = stat_probs.iter().zip(mp.iter()).map(|(&ps, &pm)| ps.max(1e-9).powf(1.0 - w_mkt) * pm.max(1e-9).powf(w_mkt)).collect();
-            let s: f64 = raw.iter().sum();
-            raw.into_iter().map(|v| v / s.max(1e-12)).collect()
+    let (scores, stat_probs, final_probs): (Vec<f64>, Vec<f64>, Vec<f64>) = match &params.neural_weights {
+        Some(nn) => {
+            let is_trotto = if race.discipline == Discipline::Trotto { 1.0_f32 } else { 0.0_f32 };
+            let log_field = (n_active.max(1) as f32).ln();
+            let is_foreign = if race.is_foreign { 1.0_f32 } else { 0.0_f32 };
+            let centered_lm: Vec<f32> = match &market_probs {
+                Some(mp) => {
+                    let logs: Vec<f32> = mp.iter().map(|&p| p.max(1e-6).ln() as f32).collect();
+                    let mean = logs.iter().sum::<f32>() / logs.len().max(1) as f32;
+                    logs.into_iter().map(|l| (l - mean).clamp(-4.0, 4.0)).collect()
+                }
+                None => vec![0.0_f32; n_active],
+            };
+            let stat_x: Vec<[f32; 8]> = (0..n_active)
+                .map(|k| [form_z[k] as f32, speed_z[k] as f32, apt_z[k] as f32, conn_z[k] as f32, 0.0, is_trotto, log_field, is_foreign])
+                .collect();
+            let full_x: Vec<[f32; 8]> = (0..n_active)
+                .map(|k| [form_z[k] as f32, speed_z[k] as f32, apt_z[k] as f32, conn_z[k] as f32, centered_lm[k], is_trotto, log_field, is_foreign])
+                .collect();
+            let full_logits = nn.forward_logits(&full_x);
+            let temp = params.softmax_temp.max(0.1);
+            let ps = if n_active == 1 { vec![1.0] } else { softmax(&nn.forward_logits(&stat_x), temp) };
+            let p_nn = if n_active == 1 { vec![1.0] } else { softmax(&full_logits, temp) };
+            let pf = match &market_probs {
+                Some(mp) if w_mkt > 0.0 => {
+                    let raw: Vec<f64> = p_nn.iter().zip(mp.iter()).map(|(&a, &b)| a.max(1e-9).powf(1.0 - w_mkt) * b.max(1e-9).powf(w_mkt)).collect();
+                    let s: f64 = raw.iter().sum();
+                    raw.into_iter().map(|v| v / s.max(1e-12)).collect()
+                }
+                _ => p_nn,
+            };
+            (full_logits, ps, pf)
         }
-        _ => stat_probs.clone(),
+        None => {
+            let sc: Vec<f64> = (0..n_active)
+                .map(|k| w_form * form_z[k] + w_speed * speed_z[k] + w_apt * apt_z[k] + w_conn * conn_z[k])
+                .collect();
+            let ps = if n_active == 1 { vec![1.0] } else { softmax(&sc, params.softmax_temp) };
+            let pf = match &market_probs {
+                Some(mp) if w_mkt > 0.0 => {
+                    let raw: Vec<f64> = ps.iter().zip(mp.iter()).map(|(&a, &b)| a.max(1e-9).powf(1.0 - w_mkt) * b.max(1e-9).powf(w_mkt)).collect();
+                    let s: f64 = raw.iter().sum();
+                    raw.into_iter().map(|v| v / s.max(1e-12)).collect()
+                }
+                _ => ps.clone(),
+            };
+            (sc, ps, pf)
+        }
     };
     let place_probs = harville_place_probabilities(&final_probs, place_slots as usize);
 
@@ -165,7 +202,7 @@ pub fn compute_race_predictions(ctx: &RaceContext, params: &ModelParams) -> Race
                 prob_win_final: pf, prob_place_final: place_probs[k], place_slots,
                 fair_odds_stat: (ps > 1e-6).then_some(1.0 / ps),
                 fair_odds_final: (pf > 1e-6).then_some(1.0 / pf),
-                value_edge_pct: r.odds_current.map(|q| (ps * q - 1.0) * 100.0),
+                value_edge_pct: r.odds_current.map(|q| (pf * q - 1.0) * 100.0),
                 rank_in_race: None, model_score: scores[k],
                 features: FeatureBreakdown {
                     form_z: form_z[k], speed_class_z: speed_z[k], aptitude_z: apt_z[k],

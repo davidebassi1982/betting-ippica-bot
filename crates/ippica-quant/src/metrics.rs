@@ -2,11 +2,11 @@
 
 use ippica_contracts::{sample_std_dev, EquityPoint, ProfitabilityMetrics};
 
-/// Record giornaliero aggregato di scommesse e profitti prodotto dal motore WFO.
-pub type DailyLedgerRow = (String, usize, f64, usize, usize);
+/// Record giornaliero aggregato di scommesse, profitti reali e attesi prodotto dal motore WFO.
+pub type DailyLedgerRow = (String, usize, f64, f64, usize, usize);
 
-/// Singola scommessa simulata `(profitto_netto_eur, vinta, quota_giocata)`.
-pub type BetOutcomeRow = (f64, bool, f64);
+/// Singola scommessa simulata `(profitto_netto_eur, profitto_atteso_eur, vinta, quota_giocata)`.
+pub type BetOutcomeRow = (f64, f64, bool, f64);
 
 /// Trasforma i ledger giornalieri e l'elenco scommesse in `Vec<EquityPoint>` e `ProfitabilityMetrics`.
 pub fn compute_equity_and_metrics(
@@ -19,12 +19,14 @@ pub fn compute_equity_and_metrics(
 ) -> (Vec<EquityPoint>, ProfitabilityMetrics) {
     let mut curve = Vec::with_capacity(daily.len());
     let mut cum = 0.0;
+    let mut cum_exp = 0.0;
     let mut hwm = 0.0_f64;
     let mut max_dd = 0.0_f64;
     let mut daily_profits = Vec::with_capacity(daily.len());
 
-    for (date, fold_idx, profit, day_bets, day_wins) in daily {
+    for (date, fold_idx, profit, exp_profit, day_bets, day_wins) in daily {
         cum += *profit;
+        cum_exp += *exp_profit;
         if cum > hwm { hwm = cum; }
         let dd = hwm - cum;
         if dd > max_dd { max_dd = dd; }
@@ -34,6 +36,8 @@ pub fn compute_equity_and_metrics(
             fold_index: *fold_idx,
             daily_profit_eur: *profit,
             cum_profit_eur: cum,
+            daily_expected_profit_eur: *exp_profit,
+            cum_expected_profit_eur: cum_exp,
             high_water_eur: hwm,
             drawdown_eur: dd,
             daily_bets: *day_bets,
@@ -42,15 +46,17 @@ pub fn compute_equity_and_metrics(
     }
 
     let total_bets = bets.len();
-    let total_wins = bets.iter().filter(|b| b.1).count();
+    let total_wins = bets.iter().filter(|b| b.2).count();
     let total_stake_eur = total_bets as f64 * stake_eur;
     let gross_win: f64 = bets.iter().filter(|b| b.0 > 0.0).map(|b| b.0).sum();
     let gross_loss: f64 = bets.iter().filter(|b| b.0 < 0.0).map(|b| b.0.abs()).sum();
     let net_profit_eur = cum;
     let roi_pct = if total_stake_eur > 0.0 { (net_profit_eur / total_stake_eur) * 100.0 } else { 0.0 };
+    let expected_profit_eur: f64 = bets.iter().map(|b| b.1).sum();
+    let expected_roi_pct = if total_stake_eur > 0.0 { (expected_profit_eur / total_stake_eur) * 100.0 } else { 0.0 };
     let profit_factor = if gross_loss > 1e-9 { Some(gross_win / gross_loss) } else { None };
     let avg_winning_odds = if total_wins > 0 {
-        Some(bets.iter().filter(|b| b.1).map(|b| b.2).sum::<f64>() / total_wins as f64)
+        Some(bets.iter().filter(|b| b.2).map(|b| b.3).sum::<f64>() / total_wins as f64)
     } else {
         None
     };
@@ -74,7 +80,7 @@ pub fn compute_equity_and_metrics(
     let calmar_ratio = (max_dd > 1e-9).then_some(net_profit_eur / max_dd);
 
     let (mut cur_w, mut max_w, mut cur_l, mut max_l) = (0usize, 0usize, 0usize, 0usize);
-    for &(_, won, _) in bets {
+    for &(_, _, won, _) in bets {
         if won {
             cur_w += 1; cur_l = 0; max_w = max_w.max(cur_w);
         } else {
@@ -88,6 +94,8 @@ pub fn compute_equity_and_metrics(
         total_stake_eur,
         net_profit_eur,
         roi_pct,
+        expected_profit_eur,
+        expected_roi_pct,
         profit_factor,
         sharpe_annualized,
         sortino_annualized,
@@ -114,15 +122,24 @@ mod tests {
     #[test]
     fn test_equity_and_metrics() {
         let daily = vec![
-            ("2026-01-01".into(), 0, 20.0, 2, 1),
-            ("2026-01-02".into(), 0, -10.0, 1, 0),
-            ("2026-01-03".into(), 1, -10.0, 1, 0),
-            ("2026-01-04".into(), 1, 30.0, 2, 2),
+            ("2026-01-01".into(), 0, 20.0, 5.0, 2, 1),
+            ("2026-01-02".into(), 0, -10.0, 2.0, 1, 0),
+            ("2026-01-03".into(), 1, -10.0, 3.0, 1, 0),
+            ("2026-01-04".into(), 1, 30.0, 5.0, 2, 2),
         ];
-        let bets = vec![(20.0, true, 3.0), (-10.0, false, 4.0), (-10.0, false, 5.0), (15.0, true, 2.5), (15.0, true, 2.5)];
+        let bets = vec![
+            (20.0, 3.0, true, 3.0),
+            (-10.0, 2.0, false, 4.0),
+            (-10.0, 3.0, false, 5.0),
+            (15.0, 2.5, true, 2.5),
+            (15.0, 4.5, true, 2.5),
+        ];
         let (curve, m) = compute_equity_and_metrics(&daily, &bets, 10.0, 1.2, 3.4, 4);
         assert_eq!(curve.len(), 4);
         assert!((m.net_profit_eur - 30.0).abs() < 1e-9);
+        assert!((m.expected_profit_eur - 15.0).abs() < 1e-9);
+        assert!((m.expected_roi_pct - 30.0).abs() < 1e-9);
+        assert!((curve.last().unwrap().cum_expected_profit_eur - 15.0).abs() < 1e-9);
         assert!((m.max_drawdown_eur - 20.0).abs() < 1e-9);
         assert!((m.roi_pct - 60.0).abs() < 1e-9);
         assert_eq!(m.max_win_streak, 2);

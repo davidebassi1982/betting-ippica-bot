@@ -325,18 +325,27 @@ pub fn sync_archive_range(
     Ok((ov, format!("Archivio aggiornato ({to_date} → {from_date}): {processed}/{total} giorni, +{total_races_saved} corse, +{total_quotes} quote.")))
 }
 
-/// Carica lo storico concluso, esegue il motore WFO, salva il run in SQLite e opzionalmente applica i pesi a oggi.
+/// Carica lo storico concluso, esegue il motore WFO con progresso/pausa/stop, salva il run e opzionalmente applica i pesi a oggi.
 pub fn run_wfo_and_persist(
     api: &dyn BackendDllApi,
     config: &WfoConfig,
     apply_to_today: bool,
+    pause_flag: &AtomicBool,
+    stop_flag: &AtomicBool,
+    progress: &dyn Fn(SyncProgress),
 ) -> Result<(WfoResult, Vec<WfoRunRecord>)> {
+    progress(SyncProgress {
+        stage: "wfo".into(),
+        done: 0,
+        total: 100,
+        message: "Caricamento corse storiche da SQLite...".into(),
+    });
     let raw = api.storage_call("load_historical_races", json!({
         "scope": config.scope, "discipline": config.discipline,
         "from_date": config.start_date, "to_date": config.today_date
     }))?;
     let races: Vec<HistoricalRaceRecord> = serde_json::from_value(raw)?;
-    let mut result = api.quant_run_wfo(&races, config)?;
+    let mut result = api.quant_run_wfo_controlled(&races, config, pause_flag, stop_flag, progress)?;
     let id = api.storage_call("save_wfo_run", json!({ "result": result }))?.as_i64();
     result.run_id = id;
     if apply_to_today {

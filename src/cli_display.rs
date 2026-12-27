@@ -47,14 +47,21 @@ pub fn print_db_stats(s: &DbStatsSummary) {
 pub fn print_wfo_report(res: &WfoResult) {
     let m = &res.metrics;
     println!("=== Walk-Forward Optimization ===");
-    println!("Dati: {} .. {} | Finestra oggi ({}): Backtest [{}..{}] -> Previsione [{}..{}]",
+    if !res.compute_device.is_empty() {
+        println!("Motore: {}", res.compute_device);
+    }
+    println!("Dati: {} / {} | Finestra oggi ({}): Backtest [{} / {}] -> Previsione [{} / {}]",
         res.data_start_date.as_deref().unwrap_or("-"),
         res.data_end_date.as_deref().unwrap_or("-"),
         res.config.today_date,
         res.today_backtest_start, res.today_backtest_end,
         res.today_prediction_start, res.today_prediction_end
     );
-    println!("Profitto Netto: {:+.2} € | ROI: {:+.2}% | Bets: {}/{} (WR {:.1}%)", m.net_profit_eur, m.roi_pct, m.total_wins, m.total_bets, m.win_rate_pct);
+    let delta = m.net_profit_eur - m.expected_profit_eur;
+    println!(
+        "Profitto Reale: {:+.2} € (ROI {:+.2}%) | Profitto Atteso (EV): {:+.2} € (ROI {:+.2}%) | Scostamento (R-A): {:+.2} € | Bets: {}/{} (WR {:.1}%)",
+        m.net_profit_eur, m.roi_pct, m.expected_profit_eur, m.expected_roi_pct, delta, m.total_wins, m.total_bets, m.win_rate_pct
+    );
     println!("Profit Factor: {} | Sharpe: {} | Sortino: {} | Max DD: -{:.2} € ({:.1}%) | Calmar: {}",
         m.profit_factor.map(|v| format!("{v:.2}")).unwrap_or_else(|| "-".into()),
         m.sharpe_annualized.map(|v| format!("{v:.2}")).unwrap_or_else(|| "-".into()),
@@ -70,16 +77,17 @@ pub fn print_wfo_report(res: &WfoResult) {
 
     let mut table = Table::new();
     table.load_preset(UTF8_FULL_CONDENSED);
-    table.set_header(["Fold", "Backtest", "Previsione OOS", "Gare", "Win/Bets", "Profitto", "ROI", "Brier"]);
+    table.set_header(["Fold", "Backtest", "Previsione OOS", "Gare", "Win/Bets", "Atteso EV", "Reale", "ROI R/A", "Brier"]);
     for f in &res.folds {
         table.add_row([
             if f.is_today_window { format!("#{} *", f.fold_index + 1) } else { format!("#{}", f.fold_index + 1) },
-            format!("{}..{}", f.train_start, f.train_end),
-            format!("{}..{}", f.test_start, f.test_end),
+            format!("{} / {}", f.train_start, f.train_end),
+            format!("{} / {}", f.test_start, f.test_end),
             f.test_races.to_string(),
             format!("{}/{}", f.wins, f.bets),
+            format!("{:+.2} €", f.expected_profit_eur),
             format!("{:+.2} €", f.profit_eur),
-            format!("{:+.1}%", f.roi_pct),
+            format!("{:+.1}/{:+.1}%", f.roi_pct, f.expected_roi_pct),
             format!("{:.3}", f.oos_brier),
         ]);
     }

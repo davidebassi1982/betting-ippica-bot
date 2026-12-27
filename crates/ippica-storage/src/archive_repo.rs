@@ -91,7 +91,7 @@ pub fn get_archive_overview(conn: &Connection, from_date: &str, to_date: &str) -
 
     let mut stmt = conn.prepare(
         "SELECT day_date, status, meetings_count, races_count, completed_count, quotes_count, synced_at
-         FROM archive_sync_days ORDER BY day_date DESC LIMIT 25",
+         FROM archive_sync_days ORDER BY day_date DESC",
     )?;
     let recent_days = stmt
         .query_map([], |r| {

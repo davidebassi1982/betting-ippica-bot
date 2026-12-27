@@ -82,6 +82,14 @@ pub struct HistoricalRaceRecord {
     pub runners: Vec<HistoricalRunnerRecord>,
 }
 
+/// Tipo di modello addestrato dal motore Walk-Forward Optimization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum WfoModelKind {
+    #[default]
+    NeuralGpu,
+    LinearGrid,
+}
+
 /// Configurazione e iperparametri del motore Walk-Forward Optimization.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WfoConfig {
@@ -95,6 +103,22 @@ pub struct WfoConfig {
     pub only_value_bets: bool,
     #[serde(default)]
     pub start_date: Option<String>,
+    #[serde(default)]
+    pub model_kind: WfoModelKind,
+    #[serde(default = "default_nn_epochs")]
+    pub nn_epochs: u32,
+    #[serde(default = "default_nn_lr")]
+    pub nn_learning_rate: f32,
+}
+
+/// Epoche predefinite di addestramento per la rete neurale GPU.
+fn default_nn_epochs() -> u32 {
+    120
+}
+
+/// Learning rate predefinito per l'ottimizzatore Adam della rete neurale GPU.
+fn default_nn_lr() -> f32 {
+    0.015
 }
 
 impl Default for WfoConfig {
@@ -110,6 +134,9 @@ impl Default for WfoConfig {
             use_tote_odds_if_missing: true,
             only_value_bets: true,
             start_date: None,
+            model_kind: WfoModelKind::NeuralGpu,
+            nn_epochs: default_nn_epochs(),
+            nn_learning_rate: default_nn_lr(),
         }
     }
 }
@@ -178,6 +205,10 @@ pub struct WfoFoldSummary {
     pub stake_total_eur: f64,
     pub profit_eur: f64,
     pub roi_pct: f64,
+    #[serde(default)]
+    pub expected_profit_eur: f64,
+    #[serde(default)]
+    pub expected_roi_pct: f64,
     pub oos_brier: f64,
     pub oos_log_loss: f64,
     pub params: ModelParams,
@@ -190,6 +221,10 @@ pub struct EquityPoint {
     pub fold_index: usize,
     pub daily_profit_eur: f64,
     pub cum_profit_eur: f64,
+    #[serde(default)]
+    pub daily_expected_profit_eur: f64,
+    #[serde(default)]
+    pub cum_expected_profit_eur: f64,
     pub high_water_eur: f64,
     pub drawdown_eur: f64,
     pub daily_bets: usize,
@@ -204,6 +239,10 @@ pub struct ProfitabilityMetrics {
     pub total_stake_eur: f64,
     pub net_profit_eur: f64,
     pub roi_pct: f64,
+    #[serde(default)]
+    pub expected_profit_eur: f64,
+    #[serde(default)]
+    pub expected_roi_pct: f64,
     pub profit_factor: Option<f64>,
     pub sharpe_annualized: Option<f64>,
     pub sortino_annualized: Option<f64>,
@@ -236,6 +275,8 @@ pub struct WfoResult {
     pub today_backtest_end: String,
     pub today_prediction_start: String,
     pub today_prediction_end: String,
+    #[serde(default)]
+    pub compute_device: String,
 }
 
 /// Metadati salvati di una sessione WFO persistita in SQLite.

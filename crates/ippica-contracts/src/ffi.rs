@@ -195,6 +195,7 @@ pub enum GuiCommand {
     RunWfo {
         config: WfoConfig,
     },
+    ResetWfo,
     ApplyParamsToToday {
         params: ModelParams,
         date: String,
@@ -241,6 +242,10 @@ pub enum GuiEvent {
         latest: Option<WfoResult>,
         active_params: ModelParams,
     },
+    WfoReset {
+        active_params: ModelParams,
+        message: String,
+    },
     DatabaseReset {
         overview: ArchiveOverview,
         message: String,
@@ -262,11 +267,25 @@ pub struct GuiLaunchConfig {
     pub initial_tab: Option<String>,
 }
 
+/// Callback C-ABI per notificare l'avanzamento del motore WFO dall'interno di `ippica_quant.dll`.
+pub type WfoProgressCallback =
+    unsafe extern "C" fn(done: usize, total: usize, msg_ptr: *const u8, msg_len: usize, user_data: *mut c_void);
+
+/// Controllo C-ABI opzionale passato a `ippica_quant_run_wfo_controlled` per pausa, stop e progresso.
+#[repr(C)]
+pub struct WfoControlFfi {
+    pub pause_flag: *const AtomicBool,
+    pub stop_flag: *const AtomicBool,
+    pub on_progress: Option<WfoProgressCallback>,
+    pub user_data: *mut c_void,
+}
+
 /// Bridge opaco passato da `betting-ippica-bot.exe` a `ippica_gui_run`.
 pub struct GuiHostBridge {
     pub cmd_tx: Sender<GuiCommand>,
     pub evt_rx: Receiver<GuiEvent>,
     pub config: GuiLaunchConfig,
+    pub pause_flag: Arc<AtomicBool>,
     pub stop_flag: Arc<AtomicBool>,
 }
 
@@ -302,6 +321,15 @@ pub trait BackendDllApi: Send + Sync {
         &self,
         races: &[HistoricalRaceRecord],
         config: &WfoConfig,
+    ) -> Result<WfoResult>;
+    /// Esegue il WFO con supporto a pausa, stop immediato e callback di avanzamento in tempo reale.
+    fn quant_run_wfo_controlled(
+        &self,
+        races: &[HistoricalRaceRecord],
+        config: &WfoConfig,
+        pause_flag: &AtomicBool,
+        stop_flag: &AtomicBool,
+        progress: &dyn Fn(SyncProgress),
     ) -> Result<WfoResult>;
     /// Inoltra una richiesta JSON generica a `ippica_storage.dll`.
     fn storage_call(&self, op: &str, payload: serde_json::Value) -> Result<serde_json::Value>;

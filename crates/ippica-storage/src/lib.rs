@@ -65,6 +65,10 @@ fn dispatch(op: &str, p: Value) -> Result<Value> {
             schema::reset_database(c)?;
             Ok(json!({"reset": true}))
         }),
+        "reset_wfo" => with_conn(|c| {
+            schema::reset_wfo_state(c)?;
+            Ok(json!({"reset": true}))
+        }),
         "save_model_params" => with_conn(|c| {
             let name = req_str(&p, "name")?;
             let params: ModelParams = serde_json::from_value(p["params"].clone())?;

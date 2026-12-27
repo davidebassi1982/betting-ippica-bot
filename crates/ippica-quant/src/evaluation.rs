@@ -42,7 +42,7 @@ pub fn evaluate_predictions(races: &[RacePrediction]) -> EvaluationSummary {
                 let y = if p.actual_finish_pos == Some(1) { 1.0 } else { 0.0 };
                 g.brier_sum += (p.prob_win_final - y).powi(2);
                 if p.features.history_runs_used >= 2
-                    && p.prob_win_stat >= 0.12
+                    && p.prob_win_final >= 0.12
                     && p.value_edge_pct.unwrap_or(-999.0) >= 10.0
                 {
                     if let Some(q) = p.odds_current.filter(|&q| q >= 1.0) {

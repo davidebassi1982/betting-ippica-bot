@@ -3,6 +3,79 @@
 use crate::domain::Discipline;
 use serde::{Deserialize, Serialize};
 
+/// Dimensione del vettore di feature in ingresso alla rete neurale MLP.
+pub const NN_INPUT_DIM: usize = 8;
+/// Numero di neuroni nello strato nascosto della rete neurale MLP.
+pub const NN_HIDDEN_DIM: usize = 32;
+/// Numero totale di parametri (`W1` + `b1` + `W2` + `b2` + `W_skip`).
+pub const NN_PARAM_COUNT: usize =
+    NN_HIDDEN_DIM * NN_INPUT_DIM + NN_HIDDEN_DIM + NN_HIDDEN_DIM + 1 + NN_INPUT_DIM;
+
+/// Pesi serializzabili di una rete neurale residuale MLP `8 -> 32 (SiLU) -> 1 + skip`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NeuralWeights {
+    pub input_dim: usize,
+    pub hidden_dim: usize,
+    pub weights: Vec<f32>,
+}
+
+impl NeuralWeights {
+    /// Inizializza in modo deterministico i pesi della rete con skip lineare sensibile alle feature principali.
+    pub fn init_deterministic() -> Self {
+        let mut weights = vec![0.0_f32; NN_PARAM_COUNT];
+        for j in 0..NN_HIDDEN_DIM {
+            for i in 0..NN_INPUT_DIM {
+                let idx = j * NN_INPUT_DIM + i;
+                weights[idx] = ((idx as f32 * 0.731 + 0.17).sin()) * 0.14;
+            }
+            weights[NN_HIDDEN_DIM * NN_INPUT_DIM + NN_HIDDEN_DIM + j] =
+                ((j as f32 * 1.19 + 0.41).sin()) * 0.08;
+        }
+        let skip_base = NN_HIDDEN_DIM * NN_INPUT_DIM + NN_HIDDEN_DIM + NN_HIDDEN_DIM + 1;
+        let skip_init = [0.30_f32, 0.28, 0.20, 0.22, 0.45, 0.0, 0.0, 0.0];
+        for (i, &v) in skip_init.iter().enumerate() {
+            weights[skip_base + i] = v;
+        }
+        Self {
+            input_dim: NN_INPUT_DIM,
+            hidden_dim: NN_HIDDEN_DIM,
+            weights,
+        }
+    }
+
+    /// Esegue la forward pass della rete neurale su tutti i partenti di una corsa restituendo i logit.
+    pub fn forward_logits(&self, runner_feats: &[[f32; NN_INPUT_DIM]]) -> Vec<f64> {
+        if self.weights.len() < NN_PARAM_COUNT {
+            return vec![0.0; runner_feats.len()];
+        }
+        let b1_off = NN_HIDDEN_DIM * NN_INPUT_DIM;
+        let w2_off = b1_off + NN_HIDDEN_DIM;
+        let b2_off = w2_off + NN_HIDDEN_DIM;
+        let skip_off = b2_off + 1;
+
+        runner_feats
+            .iter()
+            .map(|x| {
+                let mut acc = self.weights[b2_off];
+                for j in 0..NN_HIDDEN_DIM {
+                    let row = j * NN_INPUT_DIM;
+                    let mut z = self.weights[b1_off + j];
+                    for i in 0..NN_INPUT_DIM {
+                        z += self.weights[row + i] * x[i];
+                    }
+                    let sig = 1.0_f32 / (1.0_f32 + (-z.clamp(-16.0, 16.0)).exp());
+                    let h = z * sig;
+                    acc += self.weights[w2_off + j] * h;
+                }
+                for i in 0..NN_INPUT_DIM {
+                    acc += self.weights[skip_off + i] * x[i];
+                }
+                acc as f64
+            })
+            .collect()
+    }
+}
+
 /// Parametri ottimizzabili del modello di previsione e delle regole di puntata.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ModelParams {
@@ -15,6 +88,8 @@ pub struct ModelParams {
     pub min_edge_pct: f64,
     pub min_prob: f64,
     pub max_odds: f64,
+    #[serde(default)]
+    pub neural_weights: Option<NeuralWeights>,
 }
 
 impl Default for ModelParams {
@@ -30,6 +105,7 @@ impl Default for ModelParams {
             min_edge_pct: 8.0,
             min_prob: 0.12,
             max_odds: 15.0,
+            neural_weights: None,
         }
     }
 }
@@ -59,7 +135,7 @@ impl ModelParams {
         let Some(q) = p.odds_current.filter(|&q| q > 1.0 && q <= self.max_odds) else {
             return false;
         };
-        p.prob_win_stat >= self.min_prob && (p.prob_win_stat * q - 1.0) * 100.0 >= self.min_edge_pct
+        p.prob_win_final >= self.min_prob && (p.prob_win_final * q - 1.0) * 100.0 >= self.min_edge_pct
     }
 }
 
@@ -260,4 +336,24 @@ pub struct EvaluationSummary {
     pub trotto: GroupMetrics,
     pub galoppo: GroupMetrics,
     pub comparisons: Vec<CompletedRaceComparison>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Verifica che la rete neurale deterministica produca logit finiti e coerenti con le feature.
+    #[test]
+    fn test_neural_forward_monotonic() {
+        let nn = NeuralWeights::init_deterministic();
+        assert_eq!(nn.weights.len(), NN_PARAM_COUNT);
+        let feats = [
+            [1.5_f32, 1.2, 0.8, 0.6, 0.4, 0.0, 2.0, 0.0],
+            [-1.2_f32, -1.0, -0.5, -0.5, -0.4, 0.0, 2.0, 0.0],
+        ];
+        let logits = nn.forward_logits(&feats);
+        assert_eq!(logits.len(), 2);
+        assert!(logits[0].is_finite() && logits[1].is_finite());
+        assert!(logits[0] > logits[1]);
+    }
 }

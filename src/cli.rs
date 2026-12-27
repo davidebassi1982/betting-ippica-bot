@@ -127,6 +127,12 @@ pub struct WfoArgs {
     pub only_value_bets: bool,
     #[arg(long)]
     pub start_date: Option<String>,
+    /// Usa la griglia lineare CPU invece della rete neurale su GPU.
+    #[arg(long, default_value_t = false)]
+    pub linear: bool,
+    /// Numero di epoche di addestramento per la rete neurale GPU.
+    #[arg(long, default_value_t = 120)]
+    pub nn_epochs: u32,
 }
 
 /// Parametri per report offline da database SQLite.

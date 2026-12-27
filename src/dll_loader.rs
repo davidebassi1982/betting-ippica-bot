@@ -6,16 +6,40 @@ use ippica_contracts::{
     FfiBuffer, GuiHostBridge, GuiRunFn, HistoricalRaceRecord, HorsePrestazioniBundle,
     HttpBatchRequest, HttpFetchItem, MeetingSummary, ModelParams, ParseIndexRequest,
     ParseMeetingRequest, ParsePrestazioniRequest, ParseStatisticheRequest, ParsedRaceResult,
-    PersonStatsBundle, RaceContext, RaceDetail, RacePrediction, WfoConfig, WfoResult,
+    PersonStatsBundle, RaceContext, RaceDetail, RacePrediction, SyncProgress, WfoConfig,
+    WfoControlFfi, WfoResult,
 };
 use libloading::Library;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 type FfiCallFn = unsafe extern "C" fn(*const u8, usize) -> FfiBuffer;
+type FfiWfoCtrlFn = unsafe extern "C" fn(*const u8, usize, *const WfoControlFfi) -> FfiBuffer;
 type FfiFreeFn = unsafe extern "C" fn(FfiBuffer);
+
+/// Trampolino C-ABI per convertire i callback di progresso di `ippica_quant.dll` in `SyncProgress`.
+unsafe extern "C" fn wfo_progress_trampoline(
+    done: usize,
+    total: usize,
+    msg_ptr: *const u8,
+    msg_len: usize,
+    user_data: *mut c_void,
+) {
+    if user_data.is_null() {
+        return;
+    }
+    let message = if msg_ptr.is_null() || msg_len == 0 {
+        String::new()
+    } else {
+        let slice = unsafe { std::slice::from_raw_parts(msg_ptr, msg_len) };
+        String::from_utf8_lossy(slice).into_owned()
+    };
+    let cb = unsafe { &*(user_data as *const &dyn Fn(SyncProgress)) };
+    cb(SyncProgress { stage: "wfo".into(), done, total, message });
+}
 
 /// Insieme delle DLL backend caricate dinamicamente e mantenute vive per l'intera esecuzione.
 pub struct LoadedBackends {
@@ -37,6 +61,7 @@ pub struct LoadedBackends {
     quant_predict_fn: FfiCallFn,
     quant_eval_fn: FfiCallFn,
     quant_wfo_fn: FfiCallFn,
+    quant_wfo_ctrl_fn: FfiWfoCtrlFn,
     quant_free_fn: FfiFreeFn,
 }
 
@@ -98,6 +123,7 @@ impl LoadedBackends {
             quant_predict_fn: load_sym(&quant_lib, b"ippica_quant_predict_races\0")?,
             quant_eval_fn: load_sym(&quant_lib, b"ippica_quant_evaluate_day\0")?,
             quant_wfo_fn: load_sym(&quant_lib, b"ippica_quant_run_wfo\0")?,
+            quant_wfo_ctrl_fn: load_sym(&quant_lib, b"ippica_quant_run_wfo_controlled\0")?,
             quant_free_fn: load_sym(&quant_lib, b"ippica_quant_free\0")?,
             _http_lib: http_lib,
             _parser_lib: parser_lib,
@@ -149,6 +175,27 @@ impl BackendDllApi for LoadedBackends {
     /// Delega il motore Walk-Forward Optimization a `ippica_quant.dll`.
     fn quant_run_wfo(&self, races: &[HistoricalRaceRecord], config: &WfoConfig) -> Result<WfoResult> {
         call_json(self.quant_wfo_fn, self.quant_free_fn, &json!({ "races": races, "config": config }))
+    }
+    /// Delega il motore WFO a `ippica_quant.dll` con pausa, stop immediato e barra di avanzamento live.
+    fn quant_run_wfo_controlled(
+        &self,
+        races: &[HistoricalRaceRecord],
+        config: &WfoConfig,
+        pause_flag: &AtomicBool,
+        stop_flag: &AtomicBool,
+        progress: &dyn Fn(SyncProgress),
+    ) -> Result<WfoResult> {
+        let req = json!({ "races": races, "config": config });
+        let bytes = serde_json::to_vec(&req)?;
+        let cb_ref: &dyn Fn(SyncProgress) = progress;
+        let ctrl = WfoControlFfi {
+            pause_flag: pause_flag as *const AtomicBool,
+            stop_flag: stop_flag as *const AtomicBool,
+            on_progress: Some(wfo_progress_trampoline),
+            user_data: (&cb_ref as *const &dyn Fn(SyncProgress)) as *mut c_void,
+        };
+        let buf = unsafe { (self.quant_wfo_ctrl_fn)(bytes.as_ptr(), bytes.len(), &ctrl) };
+        read_ffi_buffer(buf, self.quant_free_fn)
     }
     /// Instrada una chiamata JSON generica a `ippica_storage.dll`.
     fn storage_call(&self, op: &str, payload: Value) -> Result<Value> {

@@ -1,12 +1,12 @@
-//! Scheda `Archivio Storico`: date libere, sync a ritroso da oggi, STOP immediato e update batch WFO.
+//! Scheda `Archivio Storico`: date libere con calendario, sync a ritroso, STOP, batch WFO e tutte le giornate con scroll.
 
 use chrono::{Duration, NaiveDate};
 use eframe::egui::{self, Color32, RichText};
-use egui_extras::{Column, TableBuilder};
+use egui_extras::{Column, DatePickerButton, TableBuilder};
 use ippica_contracts::{compute_wfo_windows, ArchiveOverview, GuiCommand, SyncProgress, WfoConfig};
 use std::collections::HashSet;
 
-/// Conta quanti giorni di `[from..=to]` sono presenti nel set `synced`.
+/// Conta quanti giorni dell'intervallo `[from / to]` sono presenti nel set `synced`.
 fn range_coverage(synced: &HashSet<&str>, from: &str, to: &str) -> (usize, usize) {
     let (Ok(s), Ok(e)) = (NaiveDate::parse_from_str(from, "%Y-%m-%d"), NaiveDate::parse_from_str(to, "%Y-%m-%d")) else {
         return (0, 0);
@@ -46,7 +46,7 @@ pub fn render_archive_tab(
 
     ui.heading("Archivio Storico (Quote ed Esiti Ufficiali)");
     ui.label(format!(
-        "Intervallo attivo: {} .. {} ({} gg) | Sincronizzati: {}/{} (OK: {}, Vuoti: {}, Errori: {}) | Direzione: da Al (oggi) a ritroso verso Dal",
+        "Intervallo attivo: {} / {} ({} gg) | Sincronizzati: {}/{} (OK: {}, Vuoti: {}, Errori: {}) | Direzione: da Al (oggi) a ritroso verso Dal",
         ov.target_start_date, ov.target_end_date, ov.target_days,
         ov.synced_days, ov.target_days, ov.ok_days, ov.empty_days, ov.error_days
     ));
@@ -57,16 +57,27 @@ pub fn render_archive_tab(
         kpi_box(ui, "Corse Salvate", &ov.total_races.to_string(), Color32::WHITE);
         kpi_box(ui, "Corse Concluse", &ov.completed_races.to_string(), Color32::LIGHT_GREEN);
         kpi_box(ui, "Partenti con Quota", &ov.runners_with_odds.to_string(), Color32::GOLD);
-        kpi_box(ui, "Intervallo DB", &format!("{} → {}", ov.oldest_race_date.as_deref().unwrap_or("-"), ov.newest_race_date.as_deref().unwrap_or("-")), Color32::from_rgb(130, 195, 255));
+        kpi_box(ui, "Intervallo DB", &format!("{} / {}", ov.oldest_race_date.as_deref().unwrap_or("-"), ov.newest_race_date.as_deref().unwrap_or("-")), Color32::from_rgb(130, 195, 255));
     });
     ui.separator();
 
+    let fallback_today = NaiveDate::parse_from_str(today_date, "%Y-%m-%d").unwrap_or_default();
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.label("Dal (YYYY-MM-DD):");
-            ui.add(egui::TextEdit::singleline(from_date).desired_width(96.0));
-            ui.label("Al (YYYY-MM-DD):");
-            ui.add(egui::TextEdit::singleline(to_date).desired_width(96.0));
+            ui.label("Dal:");
+            ui.add(egui::TextEdit::singleline(from_date).desired_width(92.0));
+            let mut from_nd = NaiveDate::parse_from_str(from_date.trim(), "%Y-%m-%d").unwrap_or(fallback_today);
+            if ui.add(DatePickerButton::new(&mut from_nd).id_salt("arch_from_picker")).changed() {
+                *from_date = from_nd.format("%Y-%m-%d").to_string();
+                cmd = Some(GuiCommand::RefreshArchiveOverview { from_date: from_date.clone(), to_date: to_date.clone() });
+            }
+            ui.label("Al:");
+            ui.add(egui::TextEdit::singleline(to_date).desired_width(92.0));
+            let mut to_nd = NaiveDate::parse_from_str(to_date.trim(), "%Y-%m-%d").unwrap_or(fallback_today);
+            if ui.add(DatePickerButton::new(&mut to_nd).id_salt("arch_to_picker")).changed() {
+                *to_date = to_nd.format("%Y-%m-%d").to_string();
+                cmd = Some(GuiCommand::RefreshArchiveOverview { from_date: from_date.clone(), to_date: to_date.clone() });
+            }
             ui.separator();
             ui.label("Preset:");
             for (lbl, days) in [("30gg", 29), ("90gg", 89), ("180gg", 179), ("1 Anno", 364), ("5 Anni", 1826)] {
@@ -137,10 +148,10 @@ pub fn render_archive_tab(
             TableBuilder::new(ui)
                 .id_salt("archive_batch_table")
                 .striped(true)
-                .max_scroll_height(155.0)
+                .max_scroll_height(145.0)
                 .column(Column::exact(46.0))
-                .column(Column::exact(195.0))
-                .column(Column::exact(195.0))
+                .column(Column::exact(220.0))
+                .column(Column::exact(220.0))
                 .column(Column::remainder().at_least(210.0))
                 .header(20.0, |mut h| {
                     for t in ["Batch", "Backtest [copertura]", "Test [copertura]", "Aggiorna dati"] { h.col(|ui| { ui.strong(t); }); }
@@ -155,8 +166,8 @@ pub fn render_archive_tab(
                                 let lbl = if w.contains_today { format!("#{} ★", w.index + 1) } else { format!("#{}", w.index + 1) };
                                 ui.label(RichText::new(lbl).color(if w.contains_today { Color32::GOLD } else { Color32::WHITE }));
                             });
-                            row.col(|ui| { ui.label(format!("{}..{} ({bt_ok}/{bt_tot})", w.train_start, w.train_end)); });
-                            row.col(|ui| { ui.label(format!("{}..{} ({ts_ok}/{ts_tot})", w.test_start, capped_test_end)); });
+                            row.col(|ui| { ui.label(format!("{} / {} ({bt_ok}/{bt_tot})", w.train_start, w.train_end)); });
+                            row.col(|ui| { ui.label(format!("{} / {} ({ts_ok}/{ts_tot})", w.test_start, capped_test_end)); });
                             row.col(|ui| {
                                 ui.horizontal(|ui| {
                                     if ui.add_enabled(!busy, egui::Button::new("↻ Backtest")).clicked() {
@@ -194,8 +205,8 @@ pub fn render_archive_tab(
     });
 
     ui.separator();
-    ui.strong("Ultime giornate sincronizzate nell'archivio");
-    let table_h = (ui.available_height() - 8.0).max(110.0);
+    ui.strong(format!("Tutte le giornate sincronizzate nell'archivio ({})", ov.recent_days.len()));
+    let table_h = (ui.available_height() - 8.0).max(140.0);
     TableBuilder::new(ui)
         .id_salt("archive_days_table")
         .striped(true)
@@ -206,21 +217,20 @@ pub fn render_archive_tab(
         .header(22.0, |mut h| {
             for t in ["Data", "Stato", "Riunioni", "Corse", "Concluse", "Quote", "Sincronizzato"] { h.col(|ui| { ui.strong(t); }); }
         })
-        .body(|mut body| {
-            for d in &ov.recent_days {
-                body.row(20.0, |mut row| {
-                    row.col(|ui| { ui.label(&d.day_date); });
-                    row.col(|ui| {
-                        let c = match d.status.as_str() { "ok" => Color32::LIGHT_GREEN, "empty" => Color32::GRAY, _ => Color32::from_rgb(245, 120, 120) };
-                        ui.label(RichText::new(&d.status).color(c));
-                    });
-                    row.col(|ui| { ui.label(d.meetings_count.to_string()); });
-                    row.col(|ui| { ui.label(d.races_count.to_string()); });
-                    row.col(|ui| { ui.label(d.completed_count.to_string()); });
-                    row.col(|ui| { ui.label(d.quotes_count.to_string()); });
-                    row.col(|ui| { ui.label(&d.synced_at); });
+        .body(|body| {
+            body.rows(20.0, ov.recent_days.len(), |mut row| {
+                let d = &ov.recent_days[row.index()];
+                row.col(|ui| { ui.label(&d.day_date); });
+                row.col(|ui| {
+                    let c = match d.status.as_str() { "ok" => Color32::LIGHT_GREEN, "empty" => Color32::GRAY, _ => Color32::from_rgb(245, 120, 120) };
+                    ui.label(RichText::new(&d.status).color(c));
                 });
-            }
+                row.col(|ui| { ui.label(d.meetings_count.to_string()); });
+                row.col(|ui| { ui.label(d.races_count.to_string()); });
+                row.col(|ui| { ui.label(d.completed_count.to_string()); });
+                row.col(|ui| { ui.label(d.quotes_count.to_string()); });
+                row.col(|ui| { ui.label(&d.synced_at); });
+            });
         });
     (cmd, stop_req)
 }

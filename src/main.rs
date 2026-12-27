@@ -10,7 +10,10 @@ use anyhow::Result;
 use chrono::Local;
 use clap::Parser;
 use cli::{Cli, Commands, GuiArgs};
-use ippica_contracts::{BackendDllApi, DbFilter, GuiCommand, GuiEvent, GuiLaunchConfig, WfoConfig};
+use ippica_contracts::{
+    BackendDllApi, DbFilter, GuiCommand, GuiEvent, GuiLaunchConfig, ModelParams, WfoConfig,
+    WfoModelKind,
+};
 use serde_json::json;
 use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
@@ -44,7 +47,7 @@ fn main() -> Result<()> {
                     today_date: today,
                     initial_tab: g.tab,
                 },
-                move |command, stop_flag, evt_tx| {
+                move |command, pause_flag, stop_flag, evt_tx| {
                     let send_prog = |p| { let _ = evt_tx.send(GuiEvent::Progress(p)); };
                     let send_ov = |ov| { let _ = evt_tx.send(GuiEvent::ArchiveOverview(ov)); };
                     let res: Result<()> = (|| match command {
@@ -90,8 +93,22 @@ fn main() -> Result<()> {
                             Ok(())
                         }
                         GuiCommand::RunWfo { config } => {
-                            let (result, history) = orchestrator::run_wfo_and_persist(api_bg.as_ref(), &config, false)?;
+                            let (result, history) = orchestrator::run_wfo_and_persist(
+                                api_bg.as_ref(), &config, false, pause_flag.as_ref(), stop_flag.as_ref(), &send_prog,
+                            )?;
                             let _ = evt_tx.send(GuiEvent::WfoFinished { result, history });
+                            Ok(())
+                        }
+                        GuiCommand::ResetWfo => {
+                            api_bg.storage_call("reset_wfo", json!({}))?;
+                            let active_params = ModelParams::default();
+                            let _ = evt_tx.send(GuiEvent::WfoReset {
+                                active_params: active_params.clone(),
+                                message: "Walk-Forward e parametri modello ripristinati ai valori predefiniti.".into(),
+                            });
+                            let (dates, races, evaluation) = orchestrator::load_date_predictions(api_bg.as_ref(), &today_bg, &DbFilter::default(), &active_params)?;
+                            let upcoming = orchestrator::load_upcoming_predictions(api_bg.as_ref(), &today_bg, &DbFilter::default(), &active_params)?;
+                            let _ = evt_tx.send(GuiEvent::DataLoaded { date: today_bg.clone(), dates, races, upcoming, evaluation, active_params });
                             Ok(())
                         }
                         GuiCommand::ApplyParamsToToday { params, date } => {
@@ -170,8 +187,14 @@ fn main() -> Result<()> {
                 use_tote_odds_if_missing: true,
                 only_value_bets: a.only_value_bets,
                 start_date: a.start_date,
+                model_kind: if a.linear { WfoModelKind::LinearGrid } else { WfoModelKind::NeuralGpu },
+                nn_epochs: a.nn_epochs,
+                nn_learning_rate: 0.015,
             };
-            let (res, _) = orchestrator::run_wfo_and_persist(api.as_ref(), &cfg, a.apply)?;
+            let pause = std::sync::atomic::AtomicBool::new(false);
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            let prog = |p: ippica_contracts::SyncProgress| println!("[{}] {}/{} - {}", p.stage, p.done, p.total, p.message);
+            let (res, _) = orchestrator::run_wfo_and_persist(api.as_ref(), &cfg, a.apply, &pause, &stop, &prog)?;
             cli_display::print_wfo_report(&res);
             if a.apply { println!("Parametri ottimali della finestra odierna applicati e salvati."); }
         }

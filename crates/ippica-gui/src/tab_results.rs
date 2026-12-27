@@ -61,11 +61,11 @@ pub fn render_results_tab(
     }
 
     ui.separator();
-    ui.strong("Selezioni Value Picks (edge >= +10% e probabilità statistica >= 12%)");
+    ui.strong("Selezioni Value Picks (edge >= +10% e probabilità calibrata >= 12%)");
     let mut values = Vec::new();
     for r in races {
         for p in &r.predictions {
-            if !p.is_scratched && p.prob_win_stat >= 0.12 && p.value_edge_pct.unwrap_or(-999.0) >= 10.0 {
+            if !p.is_scratched && p.prob_win_final >= 0.12 && p.value_edge_pct.unwrap_or(-999.0) >= 10.0 {
                 values.push((r, p));
             }
         }
@@ -77,9 +77,9 @@ pub fn render_results_tab(
         } else {
             for (r, p) in values.iter().take(25) {
                 ui.label(format!(
-                    "{} {} C{} | {} | P.stat {:.1}% | Quota {} | Edge {:+.1}% | Arr: {}",
+                    "{} {} C{} | {} | P.cal {:.1}% | Quota {} | Edge {:+.1}% | Arr: {}",
                     r.scheduled_time, r.track_name, r.race_number, p.horse_name,
-                    p.prob_win_stat * 100.0,
+                    p.prob_win_final * 100.0,
                     p.odds_current.map(|q| format!("{q:.2}")).unwrap_or_else(|| "-".into()),
                     p.value_edge_pct.unwrap_or(0.0),
                     p.actual_finish.as_deref().unwrap_or("-")
