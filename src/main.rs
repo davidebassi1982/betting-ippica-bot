@@ -265,6 +265,7 @@ fn main() -> Result<()> {
                 nn_epochs: a.nn_epochs,
                 nn_learning_rate: 0.015,
                 max_market_weight: a.max_market_weight.clamp(0.0, 0.95),
+                max_bets_per_race: a.max_bets_per_race.clamp(1, 10),
             };
             let pause = std::sync::atomic::AtomicBool::new(false);
             let stop = std::sync::atomic::AtomicBool::new(false);

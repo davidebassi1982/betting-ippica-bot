@@ -92,7 +92,34 @@ fn short_date(iso: &str) -> String {
     }
 }
 
-/// Disegna la scheda principale delle corse in verticale (elenco sopra, partenti sotto a tutta larghezza).
+/// Legge da memoria egui l'altezza persistente di una sezione ridimensionabile.
+fn load_panel_h(ctx: &egui::Context, id: &str, default_h: f32) -> f32 {
+    ctx.data_mut(|d| *d.get_temp_mut_or(egui::Id::new(id), default_h))
+}
+
+/// Disegna un divisore orizzontale trascinabile per ridimensionare l'altezza della sezione superiore.
+fn v_splitter(ui: &mut egui::Ui, id: &str, height: &mut f32, min_h: f32, max_h: f32) {
+    let w = ui.available_width().max(120.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 8.0), egui::Sense::click_and_drag());
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    }
+    if resp.dragged() {
+        *height = (*height + resp.drag_delta().y).clamp(min_h, max_h);
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(id), *height));
+    let col = if resp.dragged() || resp.hovered() {
+        Color32::from_rgb(96, 178, 255)
+    } else {
+        Color32::from_rgb(62, 72, 88)
+    };
+    let y = rect.center().y;
+    let p = ui.painter();
+    p.line_segment([egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)], egui::Stroke::new(1.5_f32, col));
+    p.line_segment([egui::pos2(rect.center().x - 24.0, y), egui::pos2(rect.center().x + 24.0, y)], egui::Stroke::new(3.0_f32, col));
+}
+
+/// Disegna la scheda principale delle corse in 3 sezioni verticali ridimensionabili.
 #[allow(clippy::too_many_arguments)]
 pub fn render_races_tab(
     ui: &mut egui::Ui,
@@ -113,13 +140,23 @@ pub fn render_races_tab(
 ) -> (Option<(String, String)>, Option<AutobetRequest>, Option<Vec<NewRealBet>>) {
     let rec_counts: Vec<usize> = races
         .iter()
-        .map(|r| r.predictions.iter().filter(|p| active_params.is_recommended_bet(p)).count())
+        .map(|r| active_params.recommended_runners_for_race(r).len())
         .collect();
     let total_rec_horses: usize = rec_counts.iter().sum();
     let total_rec_races: usize = rec_counts.iter().filter(|&&c| c > 0).count();
     let mut autobet_req: Option<AutobetRequest> = None;
     let mut save_real_bets: Option<Vec<NewRealBet>> = None;
     let pending_draft_count = real_drafts.values().filter(|(st, _)| *st > 0.0).count();
+    let avail_h = ui.available_height().max(360.0);
+    let mut sec1_h = load_panel_h(ui.ctx(), "races_sec1_h", 108.0).clamp(64.0, 280.0);
+    let mut sec2_h = load_panel_h(ui.ctx(), "races_sec2_h", (avail_h * 0.34).clamp(160.0, 260.0))
+        .clamp(90.0, (avail_h - sec1_h - 110.0).max(120.0));
+
+    // 1) Sezione superiore ridimensionabile: filtri, banner criteri e azioni SNAI/Salva
+    ui.allocate_ui(egui::vec2(ui.available_width(), sec1_h), |ui| {
+        ui.set_min_height(sec1_h);
+        ui.set_max_height(sec1_h);
+        egui::ScrollArea::vertical().id_salt("races_sec1_scroll").auto_shrink([false, false]).show(ui, |ui| {
 
     ui.horizontal_wrapped(|ui| {
         ui.selectable_value(show_selected_date_all, false, "Presenti & Future");
@@ -149,9 +186,9 @@ pub fn render_races_tab(
         .iter()
         .filter(|r| !r.has_result)
         .flat_map(|r| {
-            r.predictions
-                .iter()
-                .filter(|p| active_params.is_recommended_bet(p))
+            active_params
+                .recommended_runners_for_race(r)
+                .into_iter()
                 .map(move |p| (*r, p))
         })
         .collect();
@@ -194,8 +231,13 @@ pub fn render_races_tab(
             ui.separator();
             ui.label(
                 RichText::new(format!(
-                    "Criteri: P.cal ≥ {:.0}% | Edge ≥ {:+.1}% | Quota ≤ {:.1}",
-                    active_params.min_prob * 100.0, active_params.min_edge_pct, active_params.max_odds
+                    "Criteri: P.cal ≥ {:.0}% | Edge ≥ {:+.1}% | Q {:.1}–{:.1} | Aggio ≤ {:.0}% | Max {}/corsa",
+                    active_params.min_prob * 100.0,
+                    active_params.min_edge_pct,
+                    active_params.min_odds,
+                    active_params.max_odds,
+                    active_params.max_race_aggio_pct,
+                    active_params.max_bets_per_race.max(1)
                 ))
                 .size(11.5)
                 .color(Color32::GRAY),
@@ -250,7 +292,10 @@ pub fn render_races_tab(
             }
         });
     });
-    ui.separator();
+        });
+    });
+
+    v_splitter(ui, "races_sec1_h", &mut sec1_h, 64.0, 280.0);
 
     let visible: Vec<&RacePrediction> = races
         .iter()
@@ -277,19 +322,21 @@ pub fn render_races_tab(
     if !visible.iter().any(|r| Some(r.race_db_id) == *selected_race_id) {
         *selected_race_id = visible
             .iter()
-            .find(|r| r.predictions.iter().any(|p| active_params.is_recommended_bet(p)))
+            .find(|r| !active_params.recommended_runners_for_race(r).is_empty())
             .or_else(|| visible.first())
             .map(|r| r.race_db_id);
     }
 
     let mut clicked_horse = None;
-    let total_h = ui.available_height().max(360.0);
-    let list_h = (total_h * 0.34).clamp(170.0, 240.0);
 
-    // 1) Sezione superiore: elenco verticale compatto di tutte le corse filtrate
-    ui.strong(format!("Corse disponibili ({}) — seleziona una corsa per aprire i partenti", visible.len()));
-    egui::Frame::group(ui.style()).show(ui, |ui| {
-        TableBuilder::new(ui)
+    // 2) Sezione intermedia ridimensionabile: elenco verticale di tutte le corse filtrate
+    ui.allocate_ui(egui::vec2(ui.available_width(), sec2_h), |ui| {
+        ui.set_min_height(sec2_h);
+        ui.set_max_height(sec2_h);
+        let list_h = (sec2_h - 30.0).max(56.0);
+        ui.strong(format!("Corse disponibili ({}) — seleziona una corsa per aprire i partenti", visible.len()));
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            TableBuilder::new(ui)
             .id_salt("races_vertical_list")
             .striped(true)
             .max_scroll_height(list_h)
@@ -310,7 +357,7 @@ pub fn render_races_tab(
             .body(|mut body| {
                 for r in &visible {
                     let is_sel = Some(r.race_db_id) == *selected_race_id;
-                    let rec_n = r.predictions.iter().filter(|p| active_params.is_recommended_bet(p)).count();
+                    let rec_n = active_params.recommended_runners_for_race(r).len();
                     let country = country_from_track_code(&r.track_code, r.is_foreign);
                     let time_txt = if r.scheduled_time.is_empty() { "--:--" } else { &r.scheduled_time };
                     body.row(22.0, |mut row| {
@@ -367,10 +414,10 @@ pub fn render_races_tab(
                                 .iter()
                                 .map(|p| saved_stake_for_runner(r, p, saved_real_bets))
                                 .sum();
-                            let unbet_recs: Vec<&RunnerPrediction> = r
-                                .predictions
-                                .iter()
-                                .filter(|p| active_params.is_recommended_bet(p) && !is_already_real_bet(r, p, saved_real_bets))
+                            let unbet_recs: Vec<&RunnerPrediction> = active_params
+                                .recommended_runners_for_race(r)
+                                .into_iter()
+                                .filter(|p| !is_already_real_bet(r, p, saved_real_bets))
                                 .collect();
                             ui.horizontal(|ui| {
                                 if race_real_sum > 0.0 {
@@ -399,14 +446,15 @@ pub fn render_races_tab(
                     });
                 }
             });
+        });
     });
 
-    ui.add_space(4.0);
-    ui.separator();
+    v_splitter(ui, "races_sec2_h", &mut sec2_h, 90.0, (avail_h - sec1_h - 100.0).max(120.0));
 
-    // 2) Sezione inferiore: dettaglio e tabella partenti a tutta larghezza
+    // 3) Sezione inferiore (altezza rimanente): dettaglio e tabella partenti a tutta larghezza
     if let Some(race) = visible.iter().copied().find(|r| Some(r.race_db_id) == *selected_race_id) {
         let country = country_from_track_code(&race.track_code, race.is_foreign);
+        let (_eff_race, model_used) = active_params.effective_for_race(country, race.discipline, &race.track_code);
         ui.heading(format!(
             "[{country}] {} {} - {} ({}) C{} ({})",
             short_date(&race.meeting_date),
@@ -417,6 +465,17 @@ pub fn render_races_tab(
             if race.has_result { "CONCLUSA" } else { "DA DISPUTARE" }
         ));
         ui.horizontal_wrapped(|ui| {
+            let mdl_col = if model_used.contains("Non addestrato") {
+                Color32::GRAY
+            } else if model_used.contains("Ippodromo") {
+                Color32::LIGHT_GREEN
+            } else if model_used.contains("Paese") {
+                Color32::from_rgb(90, 195, 255)
+            } else {
+                Color32::LIGHT_GRAY
+            };
+            ui.label(RichText::new(format!("Modello: {model_used}")).color(mdl_col).strong());
+            ui.separator();
             ui.label(format!(
                 "{} | Dist: {}m | Terreno: {} | Partenti: {} | Peso mkt: {:.0}%",
                 race.race_name,
@@ -427,10 +486,10 @@ pub fn render_races_tab(
             ));
             if !race.has_result {
                 let race_sels: Vec<AutobetSelection> = {
-                    let recs: Vec<AutobetSelection> = race
-                        .predictions
-                        .iter()
-                        .filter(|p| active_params.is_recommended_bet(p) && !is_already_real_bet(race, p, saved_real_bets))
+                    let recs: Vec<AutobetSelection> = active_params
+                        .recommended_runners_for_race(race)
+                        .into_iter()
+                        .filter(|p| !is_already_real_bet(race, p, saved_real_bets))
                         .map(|p| AutobetSelection {
                             track_name: race.track_name.clone(),
                             discipline: race.discipline,
@@ -473,7 +532,7 @@ pub fn render_races_tab(
         });
         ui.separator();
 
-        let table_h = (ui.available_height() - 8.0).max(160.0);
+        let table_h = (ui.available_height() - 8.0).max(80.0);
         TableBuilder::new(ui)
             .id_salt("race_runners_full_width")
             .striped(true)
@@ -496,8 +555,9 @@ pub fn render_races_tab(
                 }
             })
             .body(|mut body| {
+                let race_recs = active_params.recommended_runners_for_race(race);
                 for p in &race.predictions {
-                    let is_bet = active_params.is_recommended_bet(p);
+                    let is_bet = race_recs.iter().any(|rp| rp.horse_id == p.horse_id);
                     body.row(22.0, |mut row| {
                         row.col(|ui| { ui.label(p.rank_in_race.map(|v| format!("#{v}")).unwrap_or_else(|| "RT".into())); });
                         row.col(|ui| { ui.label(p.saddle_number.map(|v| v.to_string()).unwrap_or_else(|| "-".into())); });

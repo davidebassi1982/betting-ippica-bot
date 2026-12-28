@@ -1,10 +1,13 @@
-//! Costruttore cronologico Point-In-Time (PIT) delle 8 feature validate
-//! `[speed_z, weight_field, weight_hist_delta, going_score, form_z, class_rating_z, connections_z, aptitude_z]`
+//! Costruttore cronologico Point-In-Time (PIT) delle 12 feature validate:
+//! `[speed_z, weight_field, weight_hist_delta, going_score, form_z, class_rating_z,
+//!   connections_z, aptitude_z, layoff_score, momentum_z, jockey_switch_z, profile_signal_z]`
 //! senza alcun data leakage.
 
+use chrono::NaiveDate;
 use ippica_contracts::{
-    encode_going_score, parse_galoppo_margin_lengths, parse_trotto_km_time_sec, smoothed_rate,
-    weighted_decay_avg, z_scores, Discipline, HistoricalRaceRecord, NN_INPUT_DIM,
+    encode_going_score, encode_layoff_score, encode_sex_bonus, parse_galoppo_margin_lengths,
+    parse_iso_date, parse_trotto_km_time_sec, smoothed_rate, weighted_decay_avg, z_scores,
+    Discipline, HistoricalRaceRecord, NN_INPUT_DIM,
 };
 use std::collections::HashMap;
 
@@ -20,8 +23,12 @@ struct RunningStats {
     recent_log_prizes: Vec<f64>,
     runs: u32,
     wins: u32,
+    rp_count: u32,
     by_track: HashMap<String, (u32, u32)>,
     last_rating: Option<f64>,
+    last_race_date: Option<NaiveDate>,
+    last_driver_key: Option<String>,
+    last_equipment: Option<String>,
 }
 
 impl RunningStats {
@@ -41,12 +48,25 @@ impl RunningStats {
         }
     }
 
-    /// Registra l'esito normalizzato della corsa, il montepremi e il bilancio per ippodromo.
-    fn push_outcome(&mut self, track_low: &str, finish_pos: Option<u32>, starters: usize, prize_eur: Option<f64>) {
+    /// Registra l'esito normalizzato della corsa, il montepremi, le rotture `RP`/`NP` e lo stato dell'ultima uscita.
+    fn push_outcome(
+        &mut self,
+        track_low: &str,
+        race_date: Option<NaiveDate>,
+        finish_pos: Option<u32>,
+        starters: usize,
+        prize_eur: Option<f64>,
+        driver_key: Option<&str>,
+        equipment: Option<&str>,
+        rating: Option<f64>,
+    ) {
         self.runs += 1;
         let won = finish_pos == Some(1);
         if won {
             self.wins += 1;
+        }
+        if finish_pos.is_none() {
+            self.rp_count += 1;
         }
         let m = starters.max(2) as f64;
         let q = finish_pos
@@ -66,6 +86,18 @@ impl RunningStats {
         e.0 += 1;
         if won {
             e.1 += 1;
+        }
+        if let Some(d) = race_date {
+            self.last_race_date = Some(d);
+        }
+        if let Some(dk) = driver_key {
+            self.last_driver_key = Some(dk.to_string());
+        }
+        if let Some(eq) = equipment {
+            self.last_equipment = Some(eq.to_string());
+        }
+        if let Some(rt) = rating {
+            self.last_rating = Some(rt);
         }
     }
 
@@ -94,6 +126,17 @@ impl RunningStats {
         }
         let rev: Vec<f64> = self.recent_scores.iter().copied().rev().collect();
         Some(weighted_decay_avg(&rev, DECAY))
+    }
+
+    /// Scarto tra l'ultima uscita e la media delle uscite precedenti (`>= 2` corse storiche).
+    fn momentum(&self) -> f64 {
+        if self.recent_scores.len() < 2 {
+            return 0.0;
+        }
+        let last = *self.recent_scores.last().unwrap();
+        let prev = &self.recent_scores[..self.recent_scores.len() - 1];
+        let mean_prev = prev.iter().sum::<f64>() / prev.len() as f64;
+        last - mean_prev
     }
 
     /// Media esponenziale del log-montepremi delle ultime gare disputate.
@@ -155,8 +198,8 @@ fn parse_short_form(code: &str) -> f64 {
     s / w
 }
 
-/// Calcola la matrice `[speed_z, weight_field, weight_hist_delta, going_score, form_z, class_rating_z, connections_z, aptitude_z]`.
-/// L'aggiornamento dello stato avviene a fine giornata: nessuna corsa del giorno `d` vede esiti o rating del giorno `>= d`.
+/// Calcola la matrice PIT 12D strettamente pre-giorno per ogni partente di ogni corsa.
+/// Nessuna corsa del giorno `d` vede esiti, rating, driver precedenti o rotture del giorno `>= d`.
 pub fn build_pit_feature_matrix(races: &[HistoricalRaceRecord]) -> Vec<Vec<[f64; NN_INPUT_DIM]>> {
     let mut out = vec![Vec::new(); races.len()];
     let mut horses: HashMap<String, RunningStats> = HashMap::new();
@@ -166,6 +209,7 @@ pub fn build_pit_feature_matrix(races: &[HistoricalRaceRecord]) -> Vec<Vec<[f64;
     let mut i = 0;
     while i < races.len() {
         let day = races[i].meeting_date.as_str();
+        let day_date = parse_iso_date(day).ok();
         let day_start = i;
         while i < races.len() && races[i].meeting_date == day {
             i += 1;
@@ -200,7 +244,6 @@ pub fn build_pit_feature_matrix(races: &[HistoricalRaceRecord]) -> Vec<Vec<[f64;
             let going_score = encode_going_score(race.going.as_deref(), None);
             let today_log_prize = race.prize_eur.filter(|&v| v > 0.0).map(|v| (1.0 + v).ln());
 
-            // Rating rigorosamente PIT: mai rating_current da righe d'archivio prive di odds_pre_race
             let pit_ratings: Vec<Option<f64>> = active_idx
                 .iter()
                 .map(|&idx| {
@@ -251,13 +294,11 @@ pub fn build_pit_feature_matrix(races: &[HistoricalRaceRecord]) -> Vec<Vec<[f64;
                 active_known_speeds.iter().sum::<f64>() / active_known_speeds.len() as f64
             };
 
-            let mut f_speed = Vec::with_capacity(active_idx.len());
-            let mut f_form = Vec::with_capacity(active_idx.len());
-            let mut f_class = Vec::with_capacity(active_idx.len());
-            let mut f_conn = Vec::with_capacity(active_idx.len());
-            let mut f_apt = Vec::with_capacity(active_idx.len());
-            let mut f_wf = Vec::with_capacity(active_idx.len());
-            let mut f_whd = Vec::with_capacity(active_idx.len());
+            let m = active_idx.len();
+            let (mut f_speed, mut f_form, mut f_class, mut f_conn, mut f_apt) =
+                (Vec::with_capacity(m), Vec::with_capacity(m), Vec::with_capacity(m), Vec::with_capacity(m), Vec::with_capacity(m));
+            let (mut f_wf, mut f_whd, mut f_layoff, mut f_mom, mut f_jsw, mut f_prof) =
+                (Vec::with_capacity(m), Vec::with_capacity(m), Vec::with_capacity(m), Vec::with_capacity(m), Vec::with_capacity(m), Vec::with_capacity(m));
 
             for (pos, &idx) in active_idx.iter().enumerate() {
                 let r = &race.runners[idx];
@@ -298,14 +339,10 @@ pub fn build_pit_feature_matrix(races: &[HistoricalRaceRecord]) -> Vec<Vec<[f64;
                     (Some(prev_lp), Some(cur_lp)) => (prev_lp - cur_lp).clamp(-2.0, 2.0) * 0.35,
                     _ => 0.0,
                 };
-                let class_raw = match race.discipline {
-                    Discipline::Galoppo => {
-                        let rt_term = (pit_ratings[pos].unwrap_or(mean_rt) - mean_rt) * 0.05;
-                        prize_delta + rt_term
-                    }
+                f_class.push(match race.discipline {
+                    Discipline::Galoppo => prize_delta + (pit_ratings[pos].unwrap_or(mean_rt) - mean_rt) * 0.05,
                     Discipline::Trotto => prize_delta + hist_wr * 2.0,
-                };
-                f_class.push(class_raw);
+                });
 
                 let d_rate = r
                     .driver_jockey_key
@@ -334,14 +371,51 @@ pub fn build_pit_feature_matrix(races: &[HistoricalRaceRecord]) -> Vec<Vec<[f64;
                         None => 0.0,
                     },
                     Discipline::Galoppo => match galoppo_mean_stall {
-                        Some(mean_s) => {
-                            let st = r.draw_stall.map(|v| v as f64).unwrap_or(mean_s);
-                            -0.012 * (st - mean_s)
-                        }
+                        Some(mean_s) => -0.012 * (r.draw_stall.map(|v| v as f64).unwrap_or(mean_s) - mean_s),
                         None => 0.0,
                     },
                 };
                 f_apt.push(track_apt + gate_bias);
+
+                let layoff_days = day_date
+                    .zip(hs.and_then(|s| s.last_race_date))
+                    .map(|(cur, prev)| (cur - prev).num_days().max(1));
+                f_layoff.push(encode_layoff_score(layoff_days));
+                f_mom.push(hs.map(RunningStats::momentum).unwrap_or(0.0));
+
+                let jsw = match (r.driver_jockey_key.as_deref(), hs.and_then(|s| s.last_driver_key.as_deref())) {
+                    (Some(cur_d), Some(prev_d)) if cur_d != prev_d => {
+                        let prev_rate = drivers.get(prev_d).map(PersonStats::quality_rate).unwrap_or(0.19);
+                        d_rate - prev_rate
+                    }
+                    _ => 0.0,
+                };
+                f_jsw.push(jsw);
+
+                let age_val = r.age.unwrap_or(if race.discipline == Discipline::Trotto { 5 } else { 4 }) as f64;
+                let sex_b = encode_sex_bonus(r.sex.as_deref(), race.discipline);
+                let prof = match race.discipline {
+                    Discipline::Trotto => {
+                        let rp_rate = hs
+                            .map(|s| smoothed_rate(s.rp_count as f64, s.runs as f64, 0.22, 6.0))
+                            .unwrap_or(0.22);
+                        -1.5 * rp_rate - 0.08 * (age_val - 5.0).abs() + sex_b
+                    }
+                    Discipline::Galoppo => {
+                        let eq_cur = r.equipment.as_deref().unwrap_or("").trim().to_ascii_uppercase();
+                        let has_hg = eq_cur.contains('P') || eq_cur.contains('C') || eq_cur.contains('L');
+                        let eq_prev = hs.and_then(|s| s.last_equipment.as_deref()).unwrap_or("").trim().to_ascii_uppercase();
+                        let eq_bonus = if has_hg && eq_cur != eq_prev {
+                            0.35
+                        } else if !eq_cur.is_empty() {
+                            0.10
+                        } else {
+                            0.0
+                        };
+                        eq_bonus - 0.08 * (age_val - 4.0).abs() + sex_b
+                    }
+                };
+                f_prof.push(prof);
             }
 
             let zs = z_scores(&f_speed);
@@ -349,15 +423,22 @@ pub fn build_pit_feature_matrix(races: &[HistoricalRaceRecord]) -> Vec<Vec<[f64;
             let zcl = z_scores(&f_class);
             let zco = z_scores(&f_conn);
             let za = z_scores(&f_apt);
+            let zm = z_scores(&f_mom);
+            let zj = z_scores(&f_jsw);
+            let zp = z_scores(&f_prof);
 
             let mut row = vec![[0.0_f64; NN_INPUT_DIM]; n];
             for (pos, &idx) in active_idx.iter().enumerate() {
-                row[idx] = [zs[pos], f_wf[pos], f_whd[pos], going_score, zf[pos], zcl[pos], zco[pos], za[pos]];
+                row[idx] = [
+                    zs[pos], f_wf[pos], f_whd[pos], going_score,
+                    zf[pos], zcl[pos], zco[pos], za[pos],
+                    f_layoff[pos], zm[pos], zj[pos], zp[pos],
+                ];
             }
             out[race_idx] = row;
         }
 
-        // 2) Aggiornamento stato a fine giornata con esiti, velocità, pesi, rating e connessioni
+        // 2) Aggiornamento stato a fine giornata con esiti, velocità, pesi, rating, driver, finimenti e rotture
         for race in &races[day_start..day_end] {
             let track_low = race.track_name.to_ascii_lowercase();
             let starters = race.runners.iter().filter(|r| !r.is_scratched).count();
@@ -371,10 +452,10 @@ pub fn build_pit_feature_matrix(races: &[HistoricalRaceRecord]) -> Vec<Vec<[f64;
                         if let Some(km_sec) = r.actual_time_or_margin.as_deref().and_then(parse_trotto_km_time_sec) {
                             hs.push_speed(1000.0 / km_sec);
                         }
-                        hs.push_outcome(&track_low, r.actual_finish_pos, starters, race.prize_eur);
-                        if let Some(rt) = r.rating_current {
-                            hs.last_rating = Some(rt);
-                        }
+                        hs.push_outcome(
+                            &track_low, day_date, r.actual_finish_pos, starters, race.prize_eur,
+                            r.driver_jockey_key.as_deref(), r.equipment.as_deref(), r.rating_current,
+                        );
                         if let Some(ref k) = r.driver_jockey_key {
                             drivers.entry(k.clone()).or_default().record(r.actual_finish_pos);
                         }
@@ -414,10 +495,10 @@ pub fn build_pit_feature_matrix(races: &[HistoricalRaceRecord]) -> Vec<Vec<[f64;
                         if let Some(w) = r.weight_kg {
                             hs.push_weight(w);
                         }
-                        hs.push_outcome(&track_low, r.actual_finish_pos, starters, race.prize_eur);
-                        if let Some(rt) = r.rating_current {
-                            hs.last_rating = Some(rt);
-                        }
+                        hs.push_outcome(
+                            &track_low, day_date, r.actual_finish_pos, starters, race.prize_eur,
+                            r.driver_jockey_key.as_deref(), r.equipment.as_deref(), r.rating_current,
+                        );
                         if let Some(ref k) = r.driver_jockey_key {
                             drivers.entry(k.clone()).or_default().record(r.actual_finish_pos);
                         }
@@ -436,10 +517,10 @@ pub fn build_pit_feature_matrix(races: &[HistoricalRaceRecord]) -> Vec<Vec<[f64;
                         if let Some(w) = r.weight_kg {
                             hs.push_weight(w);
                         }
-                        hs.push_outcome(&track_low, None, starters, race.prize_eur);
-                        if let Some(rt) = r.rating_current {
-                            hs.last_rating = Some(rt);
-                        }
+                        hs.push_outcome(
+                            &track_low, day_date, None, starters, race.prize_eur,
+                            r.driver_jockey_key.as_deref(), r.equipment.as_deref(), r.rating_current,
+                        );
                         if let Some(ref k) = r.driver_jockey_key {
                             drivers.entry(k.clone()).or_default().record(None);
                         }
@@ -459,71 +540,81 @@ mod tests {
     use super::*;
     use ippica_contracts::HistoricalRunnerRecord;
 
-    /// Verifica che al giorno 1 velocità, forma e connessioni siano neutrali e al giorno 2 premino i dati precedenti.
+    /// Verifica che al giorno 1 tutte le nuove feature PIT siano neutrali e al giorno 2 premino i dati precedenti.
     #[test]
     fn test_pit_no_same_day_leakage() {
-        let mk_run = |id: &str, t: &str, pos: u32, dj: &str| HistoricalRunnerRecord {
-            horse_id: id.into(), horse_name: id.into(), saddle_number: Some(pos), draw_stall: None,
+        let mk_run = |id: &str, t: &str, pos: Option<u32>, dj: &str| HistoricalRunnerRecord {
+            horse_id: id.into(), horse_name: id.into(), saddle_number: Some(1), draw_stall: None,
             is_scratched: false, entry_distance_m: Some(1600), weight_kg: None, rating_current: None,
-            odds_pre_race: None, actual_tote_odds: Some(2.5), actual_finish_pos: Some(pos),
-            actual_time_or_margin: Some(t.into()), driver_jockey_key: Some(dj.into()), trainer_key: None, recent_form_code: None,
+            odds_pre_race: None, actual_tote_odds: Some(2.5), actual_finish_pos: pos,
+            actual_time_or_margin: Some(t.into()), driver_jockey_key: Some(dj.into()), trainer_key: None,
+            recent_form_code: None, age: Some(5), sex: Some("c".into()), equipment: None,
         };
         let r1 = HistoricalRaceRecord {
             race_db_id: 1, meeting_date: "2026-01-01".into(), track_code: "IT1".into(), track_name: "Roma".into(),
             discipline: Discipline::Trotto, is_foreign: false, race_number: 1, prize_eur: Some(5000.0),
             distance_m: Some(1600), going: None, win_payout_eur: Some(2.5),
-            runners: vec![mk_run("A", "13.0", 1, "dA"), mk_run("B", "16.5", 2, "dB")],
+            runners: vec![mk_run("A", "13.0", Some(1), "dA"), mk_run("B", "16.5", None, "dB")],
         };
-        let r2 = HistoricalRaceRecord { race_db_id: 2, meeting_date: "2026-01-02".into(), ..r1.clone() };
+        let r2 = HistoricalRaceRecord {
+            race_db_id: 2, meeting_date: "2026-01-12".into(),
+            runners: vec![mk_run("A", "13.1", Some(1), "dA"), mk_run("B", "16.0", Some(2), "dA")],
+            ..r1.clone()
+        };
         let feats = build_pit_feature_matrix(&[r1, r2]);
-        // Giorno 1: speed_z, form_z e connections_z devono essere strettamente neutrali
+        // Giorno 1: speed_z, form_z, connections_z, layoff_score, jockey_switch_z, profile_signal_z neutrali
         assert!((feats[0][0][0] - feats[0][1][0]).abs() < 1e-9);
         assert!((feats[0][0][4] - feats[0][1][4]).abs() < 1e-9);
         assert!((feats[0][0][6] - feats[0][1][6]).abs() < 1e-9);
-        // Giorno 2: A ha velocità, forma e driver migliori di B
+        assert!(feats[0][0][8].abs() < 1e-9);
+        assert!(feats[0][0][10].abs() < 1e-9);
+        assert!(feats[0][0][11].abs() < 1e-9);
+        // Giorno 2 (11 giorni dopo): layoff fresco (+0.6), A migliore per speed/form/no-RP, B riceve jockey_switch positivo verso dA
+        assert!((feats[1][0][8] - 0.6).abs() < 1e-9);
         assert!(feats[1][0][0] > feats[1][1][0]);
         assert!(feats[1][0][4] > feats[1][1][4]);
-        assert!(feats[1][0][6] > feats[1][1][6]);
+        assert!(feats[1][1][10] > feats[1][0][10]);
+        assert!(feats[1][0][11] > feats[1][1][11]);
     }
 
     /// Verifica che nel Galoppo i distacchi cumulati, il delta peso storico e il rating PIT siano causali.
     #[test]
     fn test_pit_galoppo_cumulative_margins_and_weight_delta() {
-        let mk = |id: &str, wt: f64, rt: f64, pos: u32, tm: &str| HistoricalRunnerRecord {
+        let mk = |id: &str, wt: f64, rt: f64, pos: u32, tm: &str, eq: Option<&str>| HistoricalRunnerRecord {
             horse_id: id.into(), horse_name: id.into(), saddle_number: Some(pos), draw_stall: Some(pos),
             is_scratched: false, entry_distance_m: None, weight_kg: Some(wt), rating_current: Some(rt),
             odds_pre_race: None, actual_tote_odds: Some(3.0), actual_finish_pos: Some(pos),
-            actual_time_or_margin: Some(tm.into()), driver_jockey_key: None, trainer_key: None, recent_form_code: None,
+            actual_time_or_margin: Some(tm.into()), driver_jockey_key: None, trainer_key: None,
+            recent_form_code: None, age: Some(4), sex: Some("c".into()), equipment: eq.map(str::to_string),
         };
         let r1 = HistoricalRaceRecord {
             race_db_id: 1, meeting_date: "2026-01-01".into(), track_code: "IT1".into(), track_name: "Roma".into(),
             discipline: Discipline::Galoppo, is_foreign: false, race_number: 1, prize_eur: Some(8000.0),
             distance_m: Some(1600), going: Some("Pesante".into()), win_payout_eur: Some(3.0),
             runners: vec![
-                mk("A", 60.0, 95.0, 1, "1.36.0"),
-                mk("B", 56.0, 60.0, 2, "1 1/2"),
-                mk("C", 56.0, 58.0, 3, "4"),
+                mk("A", 60.0, 95.0, 1, "1.36.0", None),
+                mk("B", 56.0, 60.0, 2, "1 1/2", None),
+                mk("C", 56.0, 58.0, 3, "4", None),
             ],
         };
         let r2 = HistoricalRaceRecord {
             race_db_id: 2, meeting_date: "2026-01-02".into(),
             runners: vec![
-                mk("A", 56.0, 60.0, 2, "1"),
-                mk("B", 60.0, 95.0, 1, "1.35.0"),
-                mk("C", 56.0, 58.0, 3, "2"),
+                mk("A", 56.0, 60.0, 2, "1", Some("P")),
+                mk("B", 60.0, 95.0, 1, "1.35.0", None),
+                mk("C", 56.0, 58.0, 3, "2", None),
             ],
             ..r1.clone()
         };
         let feats = build_pit_feature_matrix(&[r1, r2]);
-        // Giorno 1: rating d'archivio bloccato (class_rating_z == 0), weight_hist_delta == 0, terreno == +1.0
         assert!(feats[0][0][2].abs() < 1e-9);
         assert!((feats[0][0][3] - 1.0).abs() < 1e-9);
         assert!(feats[0][0][5].abs() < 1e-9);
-        // Giorno 2: velocità A > B > C, delta peso A (+1.0) > B (-1.0), class_rating_z eredita A (95) > B (60)
         assert!(feats[1][0][0] > feats[1][1][0] && feats[1][1][0] > feats[1][2][0]);
         assert!((feats[1][0][2] - 1.0).abs() < 1e-9);
         assert!((feats[1][1][2] - (-1.0)).abs() < 1e-9);
         assert!(feats[1][0][5] > feats[1][1][5]);
+        assert!(feats[1][0][11] > feats[1][1][11], "Prima volta con paraocchi P deve dare bonus");
     }
 
     /// Verifica che rating post-gara e missingness parziale (< 90%) su sottosella/steccato siano neutralizzati.
@@ -533,7 +624,8 @@ mod tests {
             horse_id: id.into(), horse_name: id.into(), saddle_number: saddle, draw_stall: None,
             is_scratched: false, entry_distance_m: Some(1600), weight_kg: Some(57.0), rating_current: Some(rt),
             odds_pre_race: None, actual_tote_odds: Some(3.0), actual_finish_pos: pos,
-            actual_time_or_margin: None, driver_jockey_key: None, trainer_key: None, recent_form_code: Some("1-1-1".into()),
+            actual_time_or_margin: None, driver_jockey_key: None, trainer_key: None,
+            recent_form_code: Some("1-1-1".into()), age: Some(5), sex: Some("c".into()), equipment: None,
         };
         let race = HistoricalRaceRecord {
             race_db_id: 1, meeting_date: "2026-01-01".into(), track_code: "FR1".into(), track_name: "Vincennes".into(),

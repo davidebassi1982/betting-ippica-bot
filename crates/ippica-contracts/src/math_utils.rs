@@ -84,12 +84,34 @@ pub fn blend_residual_market_probs(
         }
         return softmax(logits, temperature);
     }
-    let mean_l = logits.iter().sum::<f64>() / n as f64;
-    let beta = (1.0 - w_mkt) * temperature.max(0.05);
-    let comb: Vec<f64> = logits
+    apply_market_residual(logits, market_probs, (1.0 - w_mkt) * temperature.max(0.05))
+}
+
+/// Applica un residuo centrato `alpha * (res_logits - mean)` sopra `ln(p_mkt)` (modello Benter / residuo puro).
+pub fn apply_market_residual(res_logits: &[f64], market_probs: &[f64], alpha: f64) -> Vec<f64> {
+    let n = res_logits.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 {
+        return vec![1.0];
+    }
+    if market_probs.len() != n {
+        return softmax(res_logits, alpha.max(0.05));
+    }
+    let sum_m: f64 = market_probs.iter().copied().sum();
+    if sum_m <= 1e-12 {
+        return softmax(res_logits, alpha.max(0.05));
+    }
+    let a = alpha.max(0.0);
+    if a <= 1e-9 {
+        return market_probs.iter().map(|&p| p / sum_m).collect();
+    }
+    let mean_r = res_logits.iter().sum::<f64>() / n as f64;
+    let comb: Vec<f64> = res_logits
         .iter()
         .zip(market_probs.iter())
-        .map(|(&l, &mp)| mp.max(1e-9).ln() + beta * (l - mean_l))
+        .map(|(&r, &mp)| (mp / sum_m).max(1e-9).ln() + a * (r - mean_r))
         .collect();
     softmax(&comb, 1.0)
 }
@@ -170,6 +192,100 @@ pub fn sample_std_dev(values: &[f64]) -> Option<f64> {
     Some(var.sqrt())
 }
 
+/// Codifica la freschezza agonistica in base ai giorni trascorsi dall'ultima corsa.
+pub fn encode_layoff_score(days: Option<i64>) -> f64 {
+    match days {
+        Some(d) if d <= 5 => -0.4,
+        Some(d) if d <= 28 => 0.6,
+        Some(d) if d <= 60 => 0.1,
+        Some(d) if d <= 120 => -0.5,
+        Some(_) => -1.0,
+        None => 0.0,
+    }
+}
+
+/// Codifica il piccolo differenziale anagrafico legato al sesso (`m`/`c`/`f`) per disciplina.
+pub fn encode_sex_bonus(sex: Option<&str>, disc: crate::domain::Discipline) -> f64 {
+    let low = sex.unwrap_or("").trim().to_ascii_lowercase();
+    match disc {
+        crate::domain::Discipline::Trotto => match low.as_str() {
+            "m" => 0.08,
+            "f" => -0.08,
+            _ => 0.0,
+        },
+        crate::domain::Discipline::Galoppo => match low.as_str() {
+            "m" => 0.06,
+            "c" => 0.02,
+            "f" => -0.08,
+            _ => 0.0,
+        },
+    }
+}
+
+/// Calcola `(signed_r2, ulcer_index_eur, max_dd_eur)` sulla serie cronologica dei P&L per scommessa.
+/// `signed_r2` ∈ `[-1.0, +1.0]` misura quanto la curva cumulata si avvicina a una retta omogenea
+/// (`+1.0` = salita perfettamente lineare, `0.0` = piatta/rumorosa, `-1.0` = discesa lineare).
+pub fn compute_equity_shape_metrics(bet_pls: &[f64], stake_eur: f64) -> (f64, f64, f64) {
+    let _safe_stake = stake_eur.max(1e-6);
+    let m = bet_pls.len();
+    if m == 0 {
+        return (0.0, 0.0, 0.0);
+    }
+    let mut cum = Vec::with_capacity(m + 1);
+    cum.push(0.0_f64);
+    let mut y = 0.0_f64;
+    let mut hwm = 0.0_f64;
+    let mut max_dd = 0.0_f64;
+    let mut dd_sq_sum = 0.0_f64;
+    for &pl in bet_pls {
+        y += pl;
+        cum.push(y);
+        if y > hwm {
+            hwm = y;
+        }
+        let dd = hwm - y;
+        if dd > max_dd {
+            max_dd = dd;
+        }
+        dd_sq_sum += dd * dd;
+    }
+    let ulcer_index_eur = (dd_sq_sum / m as f64).sqrt();
+    if m == 1 {
+        let s = if y > 0.0 {
+            0.5
+        } else if y < 0.0 {
+            -0.5
+        } else {
+            0.0
+        };
+        return (s, ulcer_index_eur, max_dd);
+    }
+    let n = (m + 1) as f64;
+    let mean_t = m as f64 / 2.0;
+    let mean_y = cum.iter().sum::<f64>() / n;
+    let mut cov = 0.0_f64;
+    let mut var_t = 0.0_f64;
+    let mut var_y = 0.0_f64;
+    for (i, &yi) in cum.iter().enumerate() {
+        let dt = i as f64 - mean_t;
+        let dy = yi - mean_y;
+        cov += dt * dy;
+        var_t += dt * dt;
+        var_y += dy * dy;
+    }
+    let signed_r2 = if var_t <= 1e-12 || var_y <= 1e-12 {
+        0.0
+    } else {
+        let r2 = ((cov * cov) / (var_t * var_y)).clamp(0.0, 1.0);
+        if cov >= 0.0 {
+            r2
+        } else {
+            -r2
+        }
+    };
+    (signed_r2, ulcer_index_eur, max_dd)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,5 +322,43 @@ mod tests {
         for (a, b) in pure.iter().zip(sm.iter()) {
             assert!((a - b).abs() < 1e-9);
         }
+    }
+
+    /// Verifica che `apply_market_residual` lasci invariato il mercato con `alpha=0` o residui costanti.
+    #[test]
+    fn test_apply_market_residual() {
+        let mkt = vec![0.55, 0.30, 0.15];
+        let zero = apply_market_residual(&[2.0, -1.0, 0.5], &mkt, 0.0);
+        for (a, b) in zero.iter().zip(mkt.iter()) {
+            assert!((a - b).abs() < 1e-9);
+        }
+        let flat = apply_market_residual(&[0.7, 0.7, 0.7], &mkt, 1.0);
+        for (a, b) in flat.iter().zip(mkt.iter()) {
+            assert!((a - b).abs() < 1e-9);
+        }
+        let adj = apply_market_residual(&[0.5, 0.0, 0.0], &mkt, 1.0);
+        assert!(adj[0] > mkt[0] && adj[1] < mkt[1]);
+        assert!((adj.iter().sum::<f64>() - 1.0).abs() < 1e-9);
+    }
+
+    /// Verifica che le metriche di forma dell'equity premino salite lineari omogenee rispetto a profili lotteria o in discesa.
+    #[test]
+    fn test_equity_shape_metrics() {
+        let (r2_lin, ui_lin, dd_lin) = compute_equity_shape_metrics(&[10.0, 10.0, 10.0, 10.0, 10.0], 10.0);
+        assert!(r2_lin > 0.99, "r2 lineare atteso ~1.0, ottenuto {r2_lin}");
+        assert!(ui_lin.abs() < 1e-9);
+        assert!(dd_lin.abs() < 1e-9);
+
+        let (r2_lot, ui_lot, dd_lot) = compute_equity_shape_metrics(&[-10.0, -10.0, -10.0, -10.0, 90.0], 10.0);
+        assert!(r2_lot < 0.50, "r2 lotteria atteso < 0.50, ottenuto {r2_lot}");
+        assert!(ui_lot > 15.0, "ulcer lotteria atteso > 15, ottenuto {ui_lot}");
+        assert!((dd_lot - 40.0).abs() < 1e-9);
+
+        let (r2_down, ui_down, dd_down) = compute_equity_shape_metrics(&[-10.0, -10.0, -10.0, -10.0], 10.0);
+        assert!(r2_down < -0.99, "r2 discesa atteso ~-1.0, ottenuto {r2_down}");
+        assert!(ui_down > 15.0);
+        assert!((dd_down - 40.0).abs() < 1e-9);
+
+        assert_eq!(compute_equity_shape_metrics(&[], 10.0), (0.0, 0.0, 0.0));
     }
 }

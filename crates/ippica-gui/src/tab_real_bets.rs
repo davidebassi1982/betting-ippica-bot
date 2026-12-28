@@ -50,7 +50,34 @@ fn kpi_box(ui: &mut egui::Ui, label: &str, value: &str, color: Color32) {
     });
 }
 
-/// Disegna la scheda `Puntate Reali` con metriche live affiancate al WFO, inserimento manuale e registro completo.
+/// Legge da memoria egui l'altezza persistente di una sezione ridimensionabile.
+fn load_panel_h(ctx: &egui::Context, id: &str, default_h: f32) -> f32 {
+    ctx.data_mut(|d| *d.get_temp_mut_or(egui::Id::new(id), default_h))
+}
+
+/// Disegna un divisore orizzontale trascinabile per ridimensionare l'altezza della sezione superiore.
+fn v_splitter(ui: &mut egui::Ui, id: &str, height: &mut f32, min_h: f32, max_h: f32) {
+    let w = ui.available_width().max(120.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 8.0), egui::Sense::click_and_drag());
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    }
+    if resp.dragged() {
+        *height = (*height + resp.drag_delta().y).clamp(min_h, max_h);
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(id), *height));
+    let col = if resp.dragged() || resp.hovered() {
+        Color32::from_rgb(96, 178, 255)
+    } else {
+        Color32::from_rgb(62, 72, 88)
+    };
+    let y = rect.center().y;
+    let p = ui.painter();
+    p.line_segment([egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)], egui::Stroke::new(1.5_f32, col));
+    p.line_segment([egui::pos2(rect.center().x - 24.0, y), egui::pos2(rect.center().x + 24.0, y)], egui::Stroke::new(3.0_f32, col));
+}
+
+/// Disegna la scheda `Puntate Reali` in 2 sezioni verticali ridimensionabili.
 pub fn render_real_bets_tab(
     ui: &mut egui::Ui,
     summary: &RealBetPerformanceSummary,
@@ -60,16 +87,24 @@ pub fn render_real_bets_tab(
 ) -> Option<GuiCommand> {
     let mut cmd = None;
     let rm = &summary.metrics;
+    let avail_h = ui.available_height().max(260.0);
+    let mut top_h = load_panel_h(ui.ctx(), "real_bets_sec1_h", (avail_h * 0.36).clamp(180.0, 260.0))
+        .clamp(90.0, (avail_h - 110.0).max(120.0));
 
-    ui.horizontal_wrapped(|ui| {
-        ui.heading("Puntate Reali (Database Indipendente: ippica_real_bets.db)");
-        ui.separator();
-        ui.label(
-            RichText::new("Protetto da Reset Archivio e Reset WFO")
-                .size(11.0)
-                .color(Color32::LIGHT_GREEN),
-        );
-    });
+    // Sezione 1: KPI Live/WFO e inserimento manuale
+    ui.allocate_ui(egui::vec2(ui.available_width(), top_h), |ui| {
+        ui.set_min_height(top_h);
+        ui.set_max_height(top_h);
+        egui::ScrollArea::vertical().id_salt("real_bets_sec1_scroll").auto_shrink([false, false]).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.heading("Puntate Reali (Database Indipendente: ippica_real_bets.db)");
+                ui.separator();
+                ui.label(
+                    RichText::new("Protetto da Reset Archivio e Reset WFO")
+                        .size(11.0)
+                        .color(Color32::LIGHT_GREEN),
+                );
+            });
 
     // Confronto diretto KPI Live vs Backtesting WFO
     let r_col = if rm.net_profit_eur >= 0.0 { Color32::LIGHT_GREEN } else { Color32::from_rgb(245, 110, 110) };
@@ -189,14 +224,18 @@ pub fn render_real_bets_tab(
             });
         });
     }
+        });
+    });
 
-    ui.separator();
+    v_splitter(ui, "real_bets_sec1_h", &mut top_h, 90.0, (avail_h - 100.0).max(120.0));
+
+    // Sezione 2: registro completo puntate reali
     if summary.records.is_empty() {
         ui.label("Nessuna puntata reale registrata. Inseriscile dalla colonna 'Puntata Reale €' in 'Corse & Pronostici', dal riepilogo SNAI oppure con '+ Nuova Puntata Manuale'.");
         return cmd;
     }
 
-    let table_h = (ui.available_height() - 8.0).max(200.0);
+    let table_h = (ui.available_height() - 8.0).max(100.0);
     TableBuilder::new(ui)
         .id_salt("real_bets_ledger")
         .striped(true)

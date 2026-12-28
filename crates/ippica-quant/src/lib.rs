@@ -128,7 +128,7 @@ pub unsafe extern "C" fn ippica_quant_run_wfo_controlled(
             &req.races,
             &pit_features,
             &req.config,
-            &gpu_nn::train_neural_network_controlled,
+            &gpu_nn::train_neural_network_warm,
             &hooks,
         )?;
         let (equity_curve, prof_metrics) = metrics::compute_equity_and_metrics(
@@ -139,6 +139,69 @@ pub unsafe extern "C" fn ippica_quant_run_wfo_controlled(
             outcome.oos_log_loss_sum,
             outcome.oos_races,
         );
+        let mut segment_summaries = Vec::with_capacity(outcome.segment_raws.len());
+        let mut segment_equity_curves = std::collections::BTreeMap::new();
+        for (seg_k, raw) in &outcome.segment_raws {
+            let (mut summary, curve) = metrics::compute_segment_summary_and_curve(
+                seg_k,
+                &raw.country,
+                raw.discipline,
+                None,
+                None,
+                raw.has_dedicated_model,
+                &raw.model_label,
+                raw.train_races,
+                raw.test_races,
+                &raw.daily_ledger,
+                &raw.bet_outcomes,
+                req.config.stake_eur,
+                raw.oos_brier_sum,
+                raw.oos_log_loss_sum,
+                raw.oos_races,
+            );
+            if !curve.is_empty() {
+                segment_equity_curves.insert(seg_k.clone(), curve);
+            }
+            for (trk_k, trk_raw) in &outcome.track_raws {
+                if &trk_raw.parent_segment_key != seg_k {
+                    continue;
+                }
+                let (trk_sum, trk_curve) = metrics::compute_segment_summary_and_curve(
+                    trk_k,
+                    &trk_raw.country,
+                    trk_raw.discipline,
+                    Some(&trk_raw.track_code),
+                    Some(&trk_raw.track_name),
+                    trk_raw.has_dedicated_model,
+                    &trk_raw.model_label,
+                    trk_raw.train_races,
+                    trk_raw.test_races,
+                    &trk_raw.daily_ledger,
+                    &trk_raw.bet_outcomes,
+                    req.config.stake_eur,
+                    trk_raw.oos_brier_sum,
+                    trk_raw.oos_log_loss_sum,
+                    trk_raw.oos_races,
+                );
+                if !trk_curve.is_empty() {
+                    segment_equity_curves.insert(trk_k.clone(), trk_curve);
+                }
+                summary.tracks.push(trk_sum);
+            }
+            summary.tracks.sort_by(|a, b| {
+                b.bets
+                    .cmp(&a.bets)
+                    .then_with(|| b.profit_eur.partial_cmp(&a.profit_eur).unwrap_or(std::cmp::Ordering::Equal))
+                    .then_with(|| b.test_races.cmp(&a.test_races))
+            });
+            segment_summaries.push(summary);
+        }
+        segment_summaries.sort_by(|a, b| {
+            b.bets
+                .cmp(&a.bets)
+                .then_with(|| b.test_races.cmp(&a.test_races))
+                .then_with(|| a.segment_key.cmp(&b.segment_key))
+        });
         Ok(WfoResult {
             run_id: None,
             created_at: chrono::Utc::now().to_rfc3339(),
@@ -148,6 +211,8 @@ pub unsafe extern "C" fn ippica_quant_run_wfo_controlled(
             folds: outcome.folds,
             equity_curve,
             metrics: prof_metrics,
+            segment_summaries,
+            segment_equity_curves,
             recommended_today_params: outcome.recommended_today_params,
             today_backtest_start: outcome.today_backtest_start,
             today_backtest_end: outcome.today_backtest_end,

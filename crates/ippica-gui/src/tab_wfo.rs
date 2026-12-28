@@ -1,12 +1,13 @@
-//! Scheda `Walk-Forward & Grafici`: rete neurale GPU (`wgpu`), selettore data, reset WFO e update batch.
+//! Scheda `Walk-Forward & Grafici` compattata in **3 sezioni verticali ridimensionabili**:
+//! 1) Parametri, progresso e KPI | 2) Grafici vettoriali | 3) Statistiche espandibili (sx) ↔ Fold coordinati (dx).
 
 use chrono::NaiveDate;
 use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, DatePickerButton, TableBuilder};
 use ippica_contracts::{
     compute_wfo_windows, known_countries, ArchiveOverview, Discipline, GuiCommand, ModelParams,
-    RealBetPerformanceSummary, ScopeKind, SyncProgress, WfoConfig, WfoFoldSummary, WfoModelKind,
-    WfoResult, WfoRunRecord,
+    RealBetPerformanceSummary, ScopeKind, SyncProgress, WfoConfig, WfoModelKind, WfoResult,
+    WfoRunRecord,
 };
 use std::collections::HashSet;
 
@@ -15,7 +16,34 @@ fn cap_to_end<'a>(date: &'a str, max_end: &'a str) -> &'a str {
     if date > max_end { max_end } else { date }
 }
 
-/// Disegna la scheda Walk-Forward Optimization restituendo `(comando, toggle_pausa, richiesta_stop)`.
+/// Legge da memoria egui l'altezza persistente di una sezione ridimensionabile.
+fn load_panel_h(ctx: &egui::Context, id: &str, default_h: f32) -> f32 {
+    ctx.data_mut(|d| *d.get_temp_mut_or(egui::Id::new(id), default_h))
+}
+
+/// Disegna un divisore orizzontale trascinabile per ridimensionare l'altezza della sezione superiore.
+fn v_splitter(ui: &mut egui::Ui, id: &str, height: &mut f32, min_h: f32, max_h: f32) {
+    let w = ui.available_width().max(120.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 8.0), egui::Sense::click_and_drag());
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    }
+    if resp.dragged() {
+        *height = (*height + resp.drag_delta().y).clamp(min_h, max_h);
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(id), *height));
+    let col = if resp.dragged() || resp.hovered() {
+        Color32::from_rgb(96, 178, 255)
+    } else {
+        Color32::from_rgb(62, 72, 88)
+    };
+    let y = rect.center().y;
+    let p = ui.painter();
+    p.line_segment([egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)], egui::Stroke::new(1.5_f32, col));
+    p.line_segment([egui::pos2(rect.center().x - 24.0, y), egui::pos2(rect.center().x + 24.0, y)], egui::Stroke::new(3.0_f32, col));
+}
+
+/// Disegna la scheda Walk-Forward Optimization in 3 sezioni ridimensionabili restituendo `(comando, toggle_pausa, stop)`.
 #[allow(clippy::too_many_arguments)]
 pub fn render_wfo_tab(
     ui: &mut egui::Ui,
@@ -23,7 +51,10 @@ pub fn render_wfo_tab(
     start_input: &mut String,
     result: Option<&WfoResult>,
     history: &[WfoRunRecord],
+    expanded_segments: &mut HashSet<String>,
     expanded_folds: &mut HashSet<usize>,
+    selected_segment: &mut Option<String>,
+    selected_fold: &mut Option<usize>,
     real_summary: &RealBetPerformanceSummary,
     ov: &ArchiveOverview,
     active_params: &ModelParams,
@@ -35,163 +66,200 @@ pub fn render_wfo_tab(
     wfo_paused: bool,
     progress: Option<&SyncProgress>,
     today_date: &str,
-    draw_charts: impl FnOnce(&mut egui::Ui, &WfoResult, &RealBetPerformanceSummary, &mut u8, &mut bool, &mut bool),
+    draw_charts: impl FnOnce(&mut egui::Ui, &WfoResult, &RealBetPerformanceSummary, &mut Option<String>, &mut u8, &mut bool, &mut bool, f32),
+    render_stats_and_folds: impl FnOnce(&mut egui::Ui, &WfoResult, &mut HashSet<String>, &mut HashSet<usize>, &mut Option<String>, &mut Option<usize>, bool, &str, bool) -> Option<GuiCommand>,
 ) -> (Option<GuiCommand>, bool, bool) {
     let mut cmd = None;
     let mut toggle_pause = false;
     let mut stop_req = false;
-    ui.heading("Walk-Forward Optimization (Avanzamento in Avanti & Rete Neurale GPU)");
+    let avail_h = ui.available_height().max(420.0);
+    let mut sec1_h = load_panel_h(ui.ctx(), "wfo_sec1_h", 215.0).clamp(95.0, 460.0);
+    let mut sec2_h = load_panel_h(ui.ctx(), "wfo_sec2_h", (avail_h * 0.36).clamp(210.0, 320.0))
+        .clamp(140.0, (avail_h - sec1_h - 140.0).max(160.0));
 
     let fallback_today = NaiveDate::parse_from_str(today_date, "%Y-%m-%d").unwrap_or_default();
-    egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label("1° giorno WFO:");
-            ui.add(egui::TextEdit::singleline(start_input).desired_width(92.0));
-            let mut s_nd = NaiveDate::parse_from_str(start_input.trim(), "%Y-%m-%d").unwrap_or(fallback_today);
-            if ui.add(DatePickerButton::new(&mut s_nd).id_salt("wfo_start_picker")).changed() {
-                *start_input = s_nd.format("%Y-%m-%d").to_string();
-            }
-            if ui.button("Usa 1° giorno DB").clicked() {
-                if let Some(ref oldest) = ov.oldest_race_date {
-                    *start_input = oldest.clone();
-                }
-            }
-            ui.separator();
-            ui.label("Backtest (gg):");
-            ui.add(egui::DragValue::new(&mut cfg.backtest_window_days).range(1..=1460));
-            ui.label("Previsione (gg):");
-            ui.add(egui::DragValue::new(&mut cfg.prediction_window_days).range(1..=365));
-            ui.label("Stake €:");
-            ui.add(egui::DragValue::new(&mut cfg.stake_eur).range(1.0..=1000.0).speed(1.0));
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Modello:");
-            egui::ComboBox::from_id_salt("wfo_model_kind")
-                .selected_text(match cfg.model_kind {
-                    WfoModelKind::NeuralGpu => "Rete Neurale GPU (Self-Attention 8F)",
-                    WfoModelKind::LinearGrid => "Griglia Lineare (CPU)",
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut cfg.model_kind, WfoModelKind::NeuralGpu, "Rete Neurale GPU (Self-Attention 8F)");
-                    ui.selectable_value(&mut cfg.model_kind, WfoModelKind::LinearGrid, "Griglia Lineare (CPU)");
-                });
-            if cfg.model_kind == WfoModelKind::NeuralGpu {
-                ui.label("Epoche NN:");
-                ui.add(egui::DragValue::new(&mut cfg.nn_epochs).range(20..=400));
-            }
-            ui.label("Max Mercato:");
-            ui.add(egui::DragValue::new(&mut cfg.max_market_weight).range(0.0..=0.95).speed(0.02).fixed_decimals(2));
-            ui.separator();
-            ui.label("Paese:");
-            let country_lbl = cfg.country.as_deref().unwrap_or("Tutti i paesi");
-            egui::ComboBox::from_id_salt("wfo_country").selected_text(country_lbl).width(138.0).show_ui(ui, |ui| {
-                if ui.selectable_value(&mut cfg.country, None, "Tutti i paesi").clicked() {
-                    cfg.scope = ScopeKind::All;
-                }
-                for &c in known_countries() {
-                    if ui.selectable_value(&mut cfg.country, Some(c.to_string()), c).clicked() {
-                        cfg.scope = ScopeKind::All;
-                    }
-                }
-            });
-            ui.label("Disc.:");
-            egui::ComboBox::from_id_salt("wfo_disc")
-                .selected_text(cfg.discipline.map(|d| d.label()).unwrap_or("Tutte"))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut cfg.discipline, None, "Tutte");
-                    ui.selectable_value(&mut cfg.discipline, Some(Discipline::Trotto), "Trotto");
-                    ui.selectable_value(&mut cfg.discipline, Some(Discipline::Galoppo), "Galoppo");
-                });
-            ui.checkbox(&mut cfg.only_value_bets, "Solo Value");
-        });
-        ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(!busy, egui::Button::new("Esegui Walk-Forward Optimization")).clicked() {
-                cfg.today_date = today_date.to_string();
-                cfg.start_date = (!start_input.trim().is_empty()).then(|| start_input.trim().to_string());
-                cmd = Some(GuiCommand::RunWfo { config: cfg.clone() });
-            }
-            if let Some(res) = result {
-                if ui.add_enabled(!busy, egui::Button::new("Applica Parametri Ottimali a Oggi")).clicked() {
-                    cmd = Some(GuiCommand::ApplyParamsToToday {
-                        params: res.recommended_today_params.clone(),
-                        date: today_date.to_string(),
-                    });
-                }
-            }
-            if ui.add_enabled(!busy, egui::Button::new(RichText::new("Reset WFO").color(Color32::from_rgb(245, 160, 90)).strong())).clicked() {
-                cmd = Some(GuiCommand::ResetWfo);
-            }
-            if wfo_running {
-                let (p_lbl, p_col) = if wfo_paused {
-                    ("Riprendi WFO", Color32::LIGHT_GREEN)
-                } else {
-                    ("Pausa WFO", Color32::GOLD)
-                };
-                if ui.button(RichText::new(p_lbl).color(p_col).strong()).clicked() {
-                    toggle_pause = true;
-                }
-            }
-            if ui.add_enabled(busy, egui::Button::new(RichText::new("STOP").color(Color32::RED).strong())).clicked() {
-                stop_req = true;
-            }
-        });
-        if wfo_running || progress.map(|p| p.stage == "wfo").unwrap_or(false) {
-            let (frac, text) = match progress.filter(|p| p.stage == "wfo") {
-                Some(p) => {
-                    let f = if p.total > 0 { p.done as f32 / p.total as f32 } else { 0.0 };
-                    let prefix = if wfo_paused { "[IN PAUSA] " } else { "" };
-                    (f.clamp(0.0, 1.0), format!("{prefix}{}", p.message))
-                }
-                None => (0.0, if wfo_paused { "WFO in pausa...".into() } else { "Preparazione WFO...".into() }),
-            };
-            ui.add_space(3.0);
-            ui.add(
-                egui::ProgressBar::new(frac)
-                    .desired_width((ui.available_width() - 8.0).max(240.0))
-                    .show_percentage()
-                    .animate(wfo_running && !wfo_paused)
-                    .text(text),
-            );
-        }
-        let mode_badge = if active_params.neural_weights.as_ref().is_some_and(|n| n.is_compatible()) {
-            "[Self-Attention 1-Head GPU (8F) attiva]"
-        } else {
-            "[Modello Lineare attivo]"
-        };
-        ui.label(RichText::new(format!(
-            "{mode_badge} Attivi oggi -> P.cal≥{:.0}% Edge≥{:+.1}% Q≤{:.1} | T={:.2} M={:.2} | Pesi lin.: F {:.2} S {:.2} A {:.2} C {:.2}",
-            active_params.min_prob * 100.0, active_params.min_edge_pct, active_params.max_odds,
-            active_params.softmax_temp, active_params.market_weight,
-            active_params.w_form, active_params.w_speed_class, active_params.w_aptitude,
-            active_params.w_connections
-        )).size(11.0).color(Color32::GRAY));
-    });
-
-    let start_ref = if !start_input.trim().is_empty() { start_input.trim() } else { ov.oldest_race_date.as_deref().unwrap_or(today_date) };
     let effective_end = ov
         .newest_race_date
         .as_deref()
         .filter(|&d| d > today_date)
         .unwrap_or(today_date);
-    let preview_windows = compute_wfo_windows(start_ref, effective_end, cfg.backtest_window_days, cfg.prediction_window_days);
+
+    // ===== SEZIONE 1: Controlli, progresso, motore e KPI =====
+    ui.allocate_ui(egui::vec2(ui.available_width(), sec1_h), |ui| {
+        ui.set_min_height(sec1_h);
+        ui.set_max_height(sec1_h);
+        egui::ScrollArea::vertical().id_salt("wfo_sec1_scroll").auto_shrink([false, false]).show(ui, |ui| {
+            ui.heading("Walk-Forward Optimization (Modello indipendente per Ippodromo, Shape Equity & Multi-Bet)");
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("1° giorno WFO:");
+                    ui.add(egui::TextEdit::singleline(start_input).desired_width(92.0));
+                    let mut s_nd = NaiveDate::parse_from_str(start_input.trim(), "%Y-%m-%d").unwrap_or(fallback_today);
+                    if ui.add(DatePickerButton::new(&mut s_nd).id_salt("wfo_start_picker")).changed() {
+                        *start_input = s_nd.format("%Y-%m-%d").to_string();
+                    }
+                    if ui.button("Usa 1° giorno DB").clicked() {
+                        if let Some(ref oldest) = ov.oldest_race_date { *start_input = oldest.clone(); }
+                    }
+                    ui.separator();
+                    ui.label("Backtest (gg):");
+                    ui.add(egui::DragValue::new(&mut cfg.backtest_window_days).range(1..=1460));
+                    ui.label("Previsione (gg):");
+                    ui.add(egui::DragValue::new(&mut cfg.prediction_window_days).range(1..=365));
+                    ui.label("Stake €:");
+                    ui.add(egui::DragValue::new(&mut cfg.stake_eur).range(1.0..=1000.0).speed(1.0));
+                    ui.label("Max Bet/Corsa:");
+                    ui.add(egui::DragValue::new(&mut cfg.max_bets_per_race).range(1..=10));
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Modello:");
+                    egui::ComboBox::from_id_salt("wfo_model_kind")
+                        .selected_text(match cfg.model_kind {
+                            WfoModelKind::NeuralGpu => "Rete Neurale GPU (SA12 per Ippodromo)",
+                            WfoModelKind::LinearGrid => "Griglia Lineare (CPU per Ippodromo)",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut cfg.model_kind, WfoModelKind::NeuralGpu, "Rete Neurale GPU (SA12 per Ippodromo)");
+                            ui.selectable_value(&mut cfg.model_kind, WfoModelKind::LinearGrid, "Griglia Lineare (CPU per Ippodromo)");
+                        });
+                    if cfg.model_kind == WfoModelKind::NeuralGpu {
+                        ui.label("Epoche NN:");
+                        ui.add(egui::DragValue::new(&mut cfg.nn_epochs).range(20..=400));
+                    }
+                    ui.label("Max Mercato:");
+                    ui.add(egui::DragValue::new(&mut cfg.max_market_weight).range(0.0..=0.95).speed(0.02).fixed_decimals(2));
+                    ui.separator();
+                    ui.label("Paese:");
+                    let country_lbl = cfg.country.as_deref().unwrap_or("Tutti i paesi");
+                    egui::ComboBox::from_id_salt("wfo_country").selected_text(country_lbl).width(134.0).show_ui(ui, |ui| {
+                        if ui.selectable_value(&mut cfg.country, None, "Tutti i paesi").clicked() { cfg.scope = ScopeKind::All; }
+                        for &c in known_countries() {
+                            if ui.selectable_value(&mut cfg.country, Some(c.to_string()), c).clicked() { cfg.scope = ScopeKind::All; }
+                        }
+                    });
+                    ui.label("Disc.:");
+                    egui::ComboBox::from_id_salt("wfo_disc")
+                        .selected_text(cfg.discipline.map(|d| d.label()).unwrap_or("Tutte"))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut cfg.discipline, None, "Tutte");
+                            ui.selectable_value(&mut cfg.discipline, Some(Discipline::Trotto), "Trotto");
+                            ui.selectable_value(&mut cfg.discipline, Some(Discipline::Galoppo), "Galoppo");
+                        });
+                    ui.checkbox(&mut cfg.only_value_bets, "Solo Value");
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add_enabled(!busy, egui::Button::new("Esegui Walk-Forward Optimization")).clicked() {
+                        cfg.today_date = today_date.to_string();
+                        cfg.start_date = (!start_input.trim().is_empty()).then(|| start_input.trim().to_string());
+                        cmd = Some(GuiCommand::RunWfo { config: cfg.clone() });
+                    }
+                    if let Some(res) = result {
+                        if ui.add_enabled(!busy, egui::Button::new("Applica Parametri Ottimali a Oggi")).clicked() {
+                            cmd = Some(GuiCommand::ApplyParamsToToday {
+                                params: res.recommended_today_params.clone(),
+                                date: today_date.to_string(),
+                            });
+                        }
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new(RichText::new("Reset WFO").color(Color32::from_rgb(245, 160, 90)).strong())).clicked() {
+                        cmd = Some(GuiCommand::ResetWfo);
+                    }
+                    if wfo_running {
+                        let (p_lbl, p_col) = if wfo_paused { ("Riprendi WFO", Color32::LIGHT_GREEN) } else { ("Pausa WFO", Color32::GOLD) };
+                        if ui.button(RichText::new(p_lbl).color(p_col).strong()).clicked() { toggle_pause = true; }
+                    }
+                    if ui.add_enabled(busy, egui::Button::new(RichText::new("STOP").color(Color32::RED).strong())).clicked() { stop_req = true; }
+                });
+                if wfo_running || progress.map(|p| p.stage == "wfo").unwrap_or(false) {
+                    let (frac, text) = match progress.filter(|p| p.stage == "wfo") {
+                        Some(p) => {
+                            let f = if p.total > 0 { p.done as f32 / p.total as f32 } else { 0.0 };
+                            let prefix = if wfo_paused { "[IN PAUSA] " } else { "" };
+                            (f.clamp(0.0, 1.0), format!("{prefix}{}", p.message))
+                        }
+                        None => (0.0, if wfo_paused { "WFO in pausa...".into() } else { "Preparazione WFO...".into() }),
+                    };
+                    ui.add_space(2.0);
+                    ui.add(egui::ProgressBar::new(frac).desired_width((ui.available_width() - 8.0).max(240.0)).show_percentage().animate(wfo_running && !wfo_paused).text(text));
+                }
+                let mode_badge = if active_params.has_compatible_neural() {
+                    "[SA12 GPU per Ippodromo]"
+                } else {
+                    "[Modello Lineare per Ippodromo]"
+                };
+                ui.label(RichText::new(format!(
+                    "{mode_badge} Ippodromi addestrati: {} | Max {}/corsa | Aggregazione algebrica Paese & Totale",
+                    active_params.track_models.len(),
+                    active_params.max_bets_per_race.max(1),
+                )).size(11.0).color(Color32::GRAY));
+            });
+
+            if let Some(res) = result {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(format!(
+                        "Finestre: {} / {} | Ultimo BT [{} / {}] -> Test [{} / {}] | Fold: {} | Ippodromi addestrati: {}",
+                        res.data_start_date.as_deref().unwrap_or("-"), today_date,
+                        res.today_backtest_start, res.today_backtest_end,
+                        res.today_prediction_start, res.today_prediction_end,
+                        res.folds.len(),
+                        res.recommended_today_params.track_models.len(),
+                    )).strong().color(Color32::from_rgb(120, 210, 255)).size(11.5));
+                    if let (Some(first), Some(last)) = (res.folds.first(), res.folds.last()) {
+                        if ui.add_enabled(!busy, egui::Button::new("Aggiorna Tutti i Batch").small()).clicked() {
+                            cmd = Some(GuiCommand::SyncArchive {
+                                from_date: first.train_start.clone(),
+                                to_date: cap_to_end(&last.test_end, effective_end).to_string(),
+                                force_from_zero: true, concurrency: 8,
+                            });
+                        }
+                    }
+                    if !res.compute_device.is_empty() {
+                        ui.label(RichText::new(&res.compute_device).color(Color32::LIGHT_GREEN).size(11.0));
+                    }
+                });
+
+                let m = &res.metrics;
+                let p_col = if m.net_profit_eur >= 0.0 { Color32::LIGHT_GREEN } else { Color32::from_rgb(245, 110, 110) };
+                let e_col = if m.expected_profit_eur >= 0.0 { Color32::from_rgb(90, 195, 255) } else { Color32::from_rgb(245, 145, 95) };
+                let delta = m.net_profit_eur - m.expected_profit_eur;
+                let d_col = if delta >= 0.0 { Color32::LIGHT_GREEN } else { Color32::from_rgb(245, 160, 90) };
+                let s_col = if m.equity_shape_score >= 0.50 { Color32::LIGHT_GREEN } else if m.equity_shape_score >= 0.0 { Color32::GOLD } else { Color32::from_rgb(245, 115, 115) };
+                ui.horizontal_wrapped(|ui| {
+                    kpi_card(ui, "Profitto Reale", &format!("{:+.2} €", m.net_profit_eur), p_col);
+                    kpi_card(ui, "Profitto Atteso (EV)", &format!("{:+.2} €", m.expected_profit_eur), e_col);
+                    kpi_card(ui, "Scostamento (R−A)", &format!("{:+.2} €", delta), d_col);
+                    kpi_card(ui, "ROI Reale / Atteso", &format!("{:+.2}% / {:+.2}%", m.roi_pct, m.expected_roi_pct), p_col);
+                    kpi_card(ui, "Shape Equity (R²)", &format!("{:+.2}", m.equity_shape_score), s_col);
+                    kpi_card(ui, "Profit Factor", &m.profit_factor.map(|v| format!("{v:.2}")).unwrap_or_else(|| "-".into()), Color32::WHITE);
+                    kpi_card(ui, "Sharpe / Sortino", &format!("{} / {}", m.sharpe_annualized.map(|v| format!("{v:.2}")).unwrap_or_else(|| "-".into()), m.sortino_annualized.map(|v| format!("{v:.2}")).unwrap_or_else(|| "-".into())), Color32::WHITE);
+                    kpi_card(ui, "Max Drawdown", &format!("-{:.2} € ({:.1}%)", m.max_drawdown_eur, m.max_drawdown_pct), Color32::from_rgb(245, 130, 130));
+                    kpi_card(ui, "Win Rate", &format!("{:.1}% ({}/{})", m.win_rate_pct, m.total_wins, m.total_bets), Color32::GOLD);
+                    kpi_card(ui, "Brier / LogLoss", &format!("{} / {}", m.oos_brier_score.map(|v| format!("{v:.3}")).unwrap_or_else(|| "-".into()), m.oos_log_loss.map(|v| format!("{v:.3}")).unwrap_or_else(|| "-".into())), Color32::LIGHT_BLUE);
+                });
+            }
+        });
+    });
+
+    v_splitter(ui, "wfo_sec1_h", &mut sec1_h, 95.0, 460.0);
 
     let Some(res) = result else {
-        ui.add_space(6.0);
+        let start_ref = if !start_input.trim().is_empty() { start_input.trim() } else { ov.oldest_race_date.as_deref().unwrap_or(today_date) };
+        let preview_windows = compute_wfo_windows(start_ref, effective_end, cfg.backtest_window_days, cfg.prediction_window_days);
         ui.label("Anteprima Batch WFO in avanti (puoi aggiornare i dati dei singoli batch prima di eseguire):");
         if let (Some(first), Some(last)) = (preview_windows.first(), preview_windows.last()) {
             if ui.add_enabled(!busy, egui::Button::new("Aggiorna Dati di Tutti i Batch")).clicked() {
                 cmd = Some(GuiCommand::SyncArchive {
                     from_date: first.train_start.clone(),
                     to_date: cap_to_end(&last.test_end, effective_end).to_string(),
-                    force_from_zero: true,
-                    concurrency: 8,
+                    force_from_zero: true, concurrency: 8,
                 });
             }
         }
+        let preview_h = (ui.available_height() - 28.0).max(100.0);
         TableBuilder::new(ui)
             .id_salt("wfo_preview_table")
             .striped(true)
-            .max_scroll_height(260.0)
+            .max_scroll_height(preview_h)
             .column(Column::exact(52.0)).column(Column::exact(195.0)).column(Column::exact(195.0)).column(Column::remainder().at_least(170.0))
             .header(22.0, |mut h| {
                 for t in ["Batch", "Backtest [Train]", "Test [OOS]", "Aggiorna dati"] { h.col(|ui| { ui.strong(t); }); }
@@ -217,239 +285,35 @@ pub fn render_wfo_tab(
                 }
             });
         if !history.is_empty() {
-            ui.separator();
             ui.label(format!("Storico run WFO salvati: {}", history.len()));
         }
         return (cmd, toggle_pause, stop_req);
     };
 
-    ui.add_space(4.0);
-    egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(format!(
-                "Finestre in avanti da {} fino a {}: Ultimo Backtest [{} / {}] -> Test [{} / {}] | Fold: {}",
-                res.data_start_date.as_deref().unwrap_or("-"), today_date,
-                res.today_backtest_start, res.today_backtest_end,
-                res.today_prediction_start, res.today_prediction_end, res.folds.len(),
-            )).strong().color(Color32::from_rgb(120, 210, 255)));
-            if let (Some(first), Some(last)) = (res.folds.first(), res.folds.last()) {
-                if ui.add_enabled(!busy, egui::Button::new("Aggiorna Dati di Tutti i Batch")).clicked() {
-                    cmd = Some(GuiCommand::SyncArchive {
-                        from_date: first.train_start.clone(),
-                        to_date: cap_to_end(&last.test_end, effective_end).to_string(),
-                        force_from_zero: true,
-                        concurrency: 8,
-                    });
-                }
-            }
-        });
-        if !res.compute_device.is_empty() {
-            ui.label(RichText::new(format!("Motore di calcolo: {}", res.compute_device)).color(Color32::LIGHT_GREEN).strong().size(11.5));
-        }
+    // ===== SEZIONE 2: Grafici vettoriali (ridimensionabile) =====
+    ui.allocate_ui(egui::vec2(ui.available_width(), sec2_h), |ui| {
+        ui.set_min_height(sec2_h);
+        ui.set_max_height(sec2_h);
+        draw_charts(ui, res, real_summary, selected_segment, chart_mode, show_ev_line, show_real_line, sec2_h);
     });
 
-    let m = &res.metrics;
-    let p_col = if m.net_profit_eur >= 0.0 { Color32::LIGHT_GREEN } else { Color32::from_rgb(245, 110, 110) };
-    let e_col = if m.expected_profit_eur >= 0.0 { Color32::from_rgb(90, 195, 255) } else { Color32::from_rgb(245, 145, 95) };
-    let delta = m.net_profit_eur - m.expected_profit_eur;
-    let d_col = if delta >= 0.0 { Color32::LIGHT_GREEN } else { Color32::from_rgb(245, 160, 90) };
-    ui.horizontal_wrapped(|ui| {
-        kpi_card(ui, "Profitto Reale", &format!("{:+.2} €", m.net_profit_eur), p_col);
-        kpi_card(ui, "Profitto Atteso (EV)", &format!("{:+.2} €", m.expected_profit_eur), e_col);
-        kpi_card(ui, "Scostamento (R−A)", &format!("{:+.2} €", delta), d_col);
-        kpi_card(ui, "ROI Reale / Atteso", &format!("{:+.2}% / {:+.2}%", m.roi_pct, m.expected_roi_pct), p_col);
-        kpi_card(ui, "Profit Factor", &m.profit_factor.map(|v| format!("{v:.2}")).unwrap_or_else(|| "-".into()), Color32::WHITE);
-        kpi_card(ui, "Sharpe (ann.)", &m.sharpe_annualized.map(|v| format!("{v:.2}")).unwrap_or_else(|| "-".into()), Color32::WHITE);
-        kpi_card(ui, "Sortino (ann.)", &m.sortino_annualized.map(|v| format!("{v:.2}")).unwrap_or_else(|| "-".into()), Color32::WHITE);
-        kpi_card(ui, "Max Drawdown", &format!("-{:.2} € ({:.1}%)", m.max_drawdown_eur, m.max_drawdown_pct), Color32::from_rgb(245, 130, 130));
-        kpi_card(ui, "Calmar / Rec.", &m.calmar_ratio.map(|v| format!("{v:.2}")).unwrap_or_else(|| "-".into()), Color32::WHITE);
-        kpi_card(ui, "Win Rate", &format!("{:.1}% ({}/{})", m.win_rate_pct, m.total_wins, m.total_bets), Color32::GOLD);
-        kpi_card(ui, "Expectancy/Bet", &format!("{:+.2} €", m.expectancy_per_bet_eur), p_col);
-        kpi_card(ui, "Brier / LogLoss", &format!("{} / {}", m.oos_brier_score.map(|v| format!("{v:.3}")).unwrap_or_else(|| "-".into()), m.oos_log_loss.map(|v| format!("{v:.3}")).unwrap_or_else(|| "-".into())), Color32::LIGHT_BLUE);
-    });
+    v_splitter(ui, "wfo_sec2_h", &mut sec2_h, 140.0, (avail_h - sec1_h - 120.0).max(160.0));
 
-    ui.add_space(4.0);
-    egui::Frame::group(ui.style()).show(ui, |ui| {
-        let rm = &real_summary.metrics;
-        ui.strong("Confronto diretto: Backtesting WFO (OOS) vs Puntate Reali (ippica_real_bets.db)");
-        egui::Grid::new("wfo_vs_real_grid").striped(true).spacing([18.0, 3.0]).show(ui, |ui| {
-            ui.strong("Metrica");
-            ui.strong("Backtest WFO");
-            ui.strong("Puntate Reali");
-            ui.end_row();
-            ui.label("Scommesse liquidate");
-            ui.label(format!("{} ({} win)", m.total_bets, m.total_wins));
-            ui.label(format!("{} ({} win, {} in attesa)", rm.settled_bets, rm.won_bets, rm.pending_bets));
-            ui.end_row();
-            ui.label("Stake €");
-            ui.label(format!("{:.2} €", m.total_stake_eur));
-            ui.label(format!("{:.2} €", rm.settled_stake_eur));
-            ui.end_row();
-            ui.label("Profitto Reale / EV");
-            ui.label(format!("{:+.2} € / {:+.2} €", m.net_profit_eur, m.expected_profit_eur));
-            ui.label(format!("{:+.2} € / {:+.2} €", rm.net_profit_eur, rm.expected_profit_eur));
-            ui.end_row();
-            ui.label("ROI Reale / Atteso");
-            ui.label(format!("{:+.2}% / {:+.2}%", m.roi_pct, m.expected_roi_pct));
-            ui.label(format!("{:+.2}% / {:+.2}%", rm.roi_pct, rm.expected_roi_pct));
-            ui.end_row();
-            ui.label("Profit Factor / Max DD");
-            ui.label(format!("{} / -{:.2} €", m.profit_factor.map(|v| format!("{v:.2}")).unwrap_or_else(|| "-".into()), m.max_drawdown_eur));
-            ui.label(format!("{} / -{:.2} €", rm.profit_factor.map(|v| format!("{v:.2}")).unwrap_or_else(|| "-".into()), rm.max_drawdown_eur));
-            ui.end_row();
-        });
-    });
+    // ===== SEZIONE 3: Statistiche espandibili (sx) ↔ Fold coordinati (dx) =====
+    if let Some(c) = render_stats_and_folds(
+        ui, res, expanded_segments, expanded_folds, selected_segment, selected_fold, *show_ev_line, effective_end, busy,
+    ) {
+        cmd = Some(c);
+    }
 
-    ui.add_space(4.0);
-    draw_charts(ui, res, real_summary, chart_mode, show_ev_line, show_real_line);
-
-    ui.separator();
-    ui.strong("Dettaglio Fold Walk-Forward (in avanti dal 1° giorno — premi + per espandere le puntate del batch)");
-    let table_h = (ui.available_height() - 8.0).max(185.0);
-    egui::ScrollArea::horizontal().id_salt("wfo_folds_hscroll").show(ui, |ui| {
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.add_sized([28.0, 20.0], egui::Label::new(RichText::new("+").strong()));
-                ui.add_sized([48.0, 20.0], egui::Label::new(RichText::new("Fold").strong()));
-                ui.add_sized([166.0, 20.0], egui::Label::new(RichText::new("Backtest [Train]").strong()));
-                ui.add_sized([166.0, 20.0], egui::Label::new(RichText::new("Test [OOS]").strong()));
-                ui.add_sized([44.0, 20.0], egui::Label::new(RichText::new("Gare").strong()));
-                ui.add_sized([54.0, 20.0], egui::Label::new(RichText::new("Bets").strong()));
-                ui.add_sized([68.0, 20.0], egui::Label::new(RichText::new("Aggio t-2").strong()));
-                ui.add_sized([80.0, 20.0], egui::Label::new(RichText::new("Atteso (EV)").strong()));
-                ui.add_sized([80.0, 20.0], egui::Label::new(RichText::new("Reale").strong()));
-                ui.add_sized([92.0, 20.0], egui::Label::new(RichText::new("ROI R/A").strong()));
-                ui.add_sized([52.0, 20.0], egui::Label::new(RichText::new("Brier").strong()));
-                ui.add_sized([128.0, 20.0], egui::Label::new(RichText::new("Modello").strong()));
-                ui.add_sized([112.0, 20.0], egui::Label::new(RichText::new("Aggiorna").strong()));
-            });
-            ui.separator();
-            egui::ScrollArea::vertical().id_salt("wfo_folds_vscroll").max_height(table_h).show(ui, |ui| {
-                for f in &res.folds {
-                    let capped_end = cap_to_end(&f.test_end, effective_end);
-                    let is_open = expanded_folds.contains(&f.fold_index);
-                    ui.horizontal(|ui| {
-                        let sign = if is_open { "−" } else { "+" };
-                        if ui.add_sized([28.0, 20.0], egui::Button::new(RichText::new(sign).strong())).clicked() {
-                            if is_open {
-                                expanded_folds.remove(&f.fold_index);
-                            } else {
-                                expanded_folds.insert(f.fold_index);
-                            }
-                        }
-                        let txt = if f.is_today_window { format!("#{} ★", f.fold_index + 1) } else { format!("#{}", f.fold_index + 1) };
-                        ui.add_sized([48.0, 20.0], egui::Label::new(RichText::new(txt).color(if f.is_today_window { Color32::GOLD } else { Color32::WHITE })));
-                        ui.add_sized([166.0, 20.0], egui::Label::new(format!("{} / {}", f.train_start, f.train_end)));
-                        ui.add_sized([166.0, 20.0], egui::Label::new(format!("{} / {}", f.test_start, f.test_end)));
-                        ui.add_sized([44.0, 20.0], egui::Label::new(f.test_races.to_string()));
-                        ui.add_sized([54.0, 20.0], egui::Label::new(format!("{}/{}", f.wins, f.bets)));
-                        let agg_txt = f.t2_avg_aggio_pct.map(|v| format!("{v:.1}%")).unwrap_or_else(|| "-".into());
-                        ui.add_sized([68.0, 20.0], egui::Label::new(RichText::new(agg_txt).color(Color32::LIGHT_GRAY)));
-                        let e_c = if f.expected_profit_eur >= 0.0 { Color32::from_rgb(90, 195, 255) } else { Color32::from_rgb(245, 145, 95) };
-                        ui.add_sized([80.0, 20.0], egui::Label::new(RichText::new(format!("{:+.2} €", f.expected_profit_eur)).color(e_c)));
-                        let r_c = if f.profit_eur >= 0.0 { Color32::LIGHT_GREEN } else { Color32::from_rgb(245, 110, 110) };
-                        ui.add_sized([80.0, 20.0], egui::Label::new(RichText::new(format!("{:+.2} €", f.profit_eur)).color(r_c)));
-                        ui.add_sized([92.0, 20.0], egui::Label::new(format!("{:+.1}/{:+.1}%", f.roi_pct, f.expected_roi_pct)));
-                        ui.add_sized([52.0, 20.0], egui::Label::new(format!("{:.3}", f.oos_brier)));
-                        if f.params.neural_weights.as_ref().is_some_and(|n| n.is_compatible()) {
-                            ui.add_sized([128.0, 20.0], egui::Label::new(RichText::new(format!("SA8 T={:.2} M={:.2} e≥{:.0}%", f.params.softmax_temp, f.params.market_weight, f.params.min_edge_pct)).color(Color32::LIGHT_GREEN)));
-                        } else {
-                            ui.add_sized([128.0, 20.0], egui::Label::new(format!("{:.2}/{:.2}/{:.2}/{:.2}", f.params.w_form, f.params.w_speed_class, f.params.w_aptitude, f.params.w_connections)));
-                        }
-                        ui.horizontal(|ui| {
-                            if ui.add_enabled(!busy, egui::Button::new("↻ BT")).clicked() {
-                                cmd = Some(GuiCommand::SyncArchive { from_date: f.train_start.clone(), to_date: f.train_end.clone(), force_from_zero: true, concurrency: 8 });
-                            }
-                            if ui.add_enabled(!busy, egui::Button::new("↻ Test")).clicked() {
-                                cmd = Some(GuiCommand::SyncArchive { from_date: f.test_start.clone(), to_date: capped_end.to_string(), force_from_zero: true, concurrency: 8 });
-                            }
-                        });
-                    });
-                    if is_open {
-                        render_fold_bet_details(ui, f);
-                    }
-                    ui.separator();
-                }
-            });
-        });
-    });
     (cmd, toggle_pause, stop_req)
-}
-
-/// Disegna la sotto-tabella espandibile delle puntate suggerite nel periodo OOS di un singolo batch WFO.
-fn render_fold_bet_details(ui: &mut egui::Ui, f: &WfoFoldSummary) {
-    ui.horizontal(|ui| {
-        ui.add_space(28.0);
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            let agg_note = f
-                .t2_avg_aggio_pct
-                .map(|v| format!(" | Aggio medio t-2: {v:.1}%"))
-                .unwrap_or_default();
-            ui.label(
-                RichText::new(format!(
-                    "Puntate suggerite Batch #{} ({} / {}): {} bet ({} win){agg_note}",
-                    f.fold_index + 1, f.test_start, f.test_end, f.bets, f.wins
-                ))
-                .strong()
-                .color(Color32::from_rgb(130, 210, 255)),
-            );
-            if f.bet_details.is_empty() {
-                let msg = if f.bets == 0 {
-                    "Nessuna puntata suggerita in questo batch."
-                } else {
-                    "Dettagli non disponibili per questo run salvato in precedenza: riesegui il WFO per popolarli."
-                };
-                ui.label(RichText::new(msg).color(Color32::GRAY).italics());
-                return;
-            }
-            egui::ScrollArea::vertical()
-                .id_salt(("fold_details_scroll", f.fold_index))
-                .max_height(210.0)
-                .show(ui, |ui| {
-                    egui::Grid::new(("fold_details_grid", f.fold_index))
-                        .striped(true)
-                        .spacing([10.0, 2.0])
-                        .show(ui, |ui| {
-                            for h in ["Data", "Paese", "Ippodromo", "Disc.", "C.", "Cavallo", "Quota", "Prob%", "Edge%", "EV €", "Esito", "Reale €"] {
-                                ui.strong(h);
-                            }
-                            ui.end_row();
-                            for b in &f.bet_details {
-                                let horse_lbl = match b.saddle_number {
-                                    Some(sn) => format!("#{sn} {}", b.horse_name),
-                                    None => b.horse_name.clone(),
-                                };
-                                let (out_txt, out_col) = if b.won {
-                                    ("WIN 1°".to_string(), Color32::LIGHT_GREEN)
-                                } else {
-                                    let p_lbl = b.actual_finish_pos.map(|p| format!("LOSS {p}°")).unwrap_or_else(|| "LOSS NP".into());
-                                    (p_lbl, Color32::from_rgb(245, 115, 115))
-                                };
-                                ui.label(&b.race_date);
-                                ui.label(&b.country);
-                                ui.label(&b.track_name);
-                                ui.label(b.discipline.label());
-                                ui.label(format!("C{}", b.race_number));
-                                ui.label(horse_lbl);
-                                ui.label(format!("{:.2}", b.odds));
-                                ui.label(format!("{:.1}%", b.prob_win_pct));
-                                ui.label(format!("{:+.1}%", b.edge_pct));
-                                ui.label(RichText::new(format!("{:+.2}", b.expected_profit_eur)).color(Color32::from_rgb(90, 195, 255)));
-                                ui.label(RichText::new(out_txt).color(out_col).strong());
-                                ui.label(RichText::new(format!("{:+.2}", b.profit_eur)).color(out_col).strong());
-                                ui.end_row();
-                            }
-                        });
-                });
-        });
-    });
 }
 
 /// Riquadro compatto di un indicatore tecnico di profittabilità.
 fn kpi_card(ui: &mut egui::Ui, label: &str, value: &str, color: Color32) {
     egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.set_min_width(120.0);
-        ui.label(RichText::new(label).size(10.5).color(Color32::GRAY));
-        ui.label(RichText::new(value).size(13.0).strong().color(color));
+        ui.set_min_width(114.0);
+        ui.label(RichText::new(label).size(10.0).color(Color32::GRAY));
+        ui.label(RichText::new(value).size(12.5).strong().color(color));
     });
 }

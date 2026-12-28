@@ -136,6 +136,9 @@ pub struct WfoArgs {
     /// Peso massimo assegnabile al mercato nel blending residuo (`0.0..=0.95`).
     #[arg(long, default_value_t = 0.70)]
     pub max_market_weight: f64,
+    /// Numero massimo di puntate consentite per singola corsa (`1..=10`).
+    #[arg(long, default_value_t = 3)]
+    pub max_bets_per_race: u32,
 }
 
 /// Parametri per report offline da database SQLite.

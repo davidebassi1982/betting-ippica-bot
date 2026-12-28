@@ -1,6 +1,9 @@
 //! Costruzione dell'equity curve e degli indicatori tecnici di profittabilità OOS.
 
-use ippica_contracts::{sample_std_dev, EquityPoint, ProfitabilityMetrics};
+use ippica_contracts::{
+    compute_equity_shape_metrics, sample_std_dev, Discipline, EquityPoint, ProfitabilityMetrics,
+    WfoSegmentSummary,
+};
 
 /// Record giornaliero aggregato di scommesse, profitti reali e attesi prodotto dal motore WFO.
 pub type DailyLedgerRow = (String, usize, f64, f64, usize, usize);
@@ -88,6 +91,9 @@ pub fn compute_equity_and_metrics(
         }
     }
 
+    let bet_pls: Vec<f64> = bets.iter().map(|b| b.0).collect();
+    let (equity_shape_score, _, _) = compute_equity_shape_metrics(&bet_pls, stake_eur);
+
     let metrics = ProfitabilityMetrics {
         total_bets,
         total_wins,
@@ -102,6 +108,7 @@ pub fn compute_equity_and_metrics(
         max_drawdown_eur: max_dd,
         max_drawdown_pct,
         calmar_ratio,
+        equity_shape_score,
         win_rate_pct: if total_bets > 0 { (total_wins as f64 / total_bets as f64) * 100.0 } else { 0.0 },
         avg_winning_odds,
         expectancy_per_bet_eur: if total_bets > 0 { net_profit_eur / total_bets as f64 } else { 0.0 },
@@ -112,6 +119,59 @@ pub fn compute_equity_and_metrics(
         oos_races,
     };
     (curve, metrics)
+}
+
+/// Costruisce riepilogo statistico ed equity curve OOS per un singolo segmento `(Paese, Disciplina)` o ippodromo.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_segment_summary_and_curve(
+    segment_key: &str,
+    country: &str,
+    discipline: Discipline,
+    track_code: Option<&str>,
+    track_name: Option<&str>,
+    has_dedicated_model: bool,
+    model_label: &str,
+    train_races: usize,
+    test_races: usize,
+    daily: &[DailyLedgerRow],
+    bets: &[BetOutcomeRow],
+    stake_eur: f64,
+    oos_brier_sum: f64,
+    oos_log_loss_sum: f64,
+    oos_races: usize,
+) -> (WfoSegmentSummary, Vec<EquityPoint>) {
+    let (curve, m) = compute_equity_and_metrics(
+        daily,
+        bets,
+        stake_eur,
+        oos_brier_sum,
+        oos_log_loss_sum,
+        oos_races,
+    );
+    let summary = WfoSegmentSummary {
+        segment_key: segment_key.to_string(),
+        country: country.to_string(),
+        discipline,
+        track_code: track_code.map(str::to_string),
+        track_name: track_name.map(str::to_string),
+        has_dedicated_model,
+        model_label: model_label.to_string(),
+        train_races,
+        test_races,
+        bets: m.total_bets,
+        wins: m.total_wins,
+        stake_total_eur: m.total_stake_eur,
+        profit_eur: m.net_profit_eur,
+        roi_pct: m.roi_pct,
+        expected_profit_eur: m.expected_profit_eur,
+        expected_roi_pct: m.expected_roi_pct,
+        max_drawdown_eur: m.max_drawdown_eur,
+        equity_shape_score: m.equity_shape_score,
+        oos_brier: m.oos_brier_score.unwrap_or(0.0),
+        oos_log_loss: m.oos_log_loss.unwrap_or(0.0),
+        tracks: Vec::new(),
+    };
+    (summary, curve)
 }
 
 #[cfg(test)]

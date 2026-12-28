@@ -65,6 +65,12 @@ pub struct HistoricalRunnerRecord {
     pub driver_jockey_key: Option<String>,
     pub trainer_key: Option<String>,
     pub recent_form_code: Option<String>,
+    #[serde(default)]
+    pub age: Option<u32>,
+    #[serde(default)]
+    pub sex: Option<String>,
+    #[serde(default)]
+    pub equipment: Option<String>,
 }
 
 /// Dati storici essenziali di una singola corsa conclusa per il motore WFO.
@@ -115,6 +121,8 @@ pub struct WfoConfig {
     pub nn_learning_rate: f32,
     #[serde(default = "default_max_market_weight")]
     pub max_market_weight: f64,
+    #[serde(default = "default_max_bets_per_race_cfg")]
+    pub max_bets_per_race: u32,
 }
 
 /// Epoche predefinite di addestramento per la rete neurale GPU.
@@ -130,6 +138,11 @@ fn default_nn_lr() -> f32 {
 /// Limite superiore predefinito per il peso del mercato nel blending residuo.
 fn default_max_market_weight() -> f64 {
     0.70
+}
+
+/// Numero massimo predefinito di puntate consentite per singola corsa.
+fn default_max_bets_per_race_cfg() -> u32 {
+    3
 }
 
 impl Default for WfoConfig {
@@ -150,6 +163,7 @@ impl Default for WfoConfig {
             nn_epochs: default_nn_epochs(),
             nn_learning_rate: default_nn_lr(),
             max_market_weight: default_max_market_weight(),
+            max_bets_per_race: default_max_bets_per_race_cfg(),
         }
     }
 }
@@ -206,6 +220,8 @@ pub fn compute_wfo_windows(start: &str, today: &str, backtest_days: u32, predict
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WfoFoldBetDetail {
     pub race_date: String,
+    #[serde(default)]
+    pub track_code: String,
     pub track_name: String,
     pub country: String,
     pub discipline: Discipline,
@@ -220,6 +236,38 @@ pub struct WfoFoldBetDetail {
     pub profit_eur: f64,
     pub won: bool,
     pub actual_finish_pos: Option<u32>,
+    #[serde(default)]
+    pub model_used: String,
+}
+
+/// Statistiche OOS separate per uno specifico segmento `(Paese, Disciplina)` o singolo ippodromo.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WfoSegmentSummary {
+    pub segment_key: String,
+    pub country: String,
+    pub discipline: Discipline,
+    #[serde(default)]
+    pub track_code: Option<String>,
+    #[serde(default)]
+    pub track_name: Option<String>,
+    pub has_dedicated_model: bool,
+    #[serde(default)]
+    pub model_label: String,
+    pub train_races: usize,
+    pub test_races: usize,
+    pub bets: usize,
+    pub wins: usize,
+    pub stake_total_eur: f64,
+    pub profit_eur: f64,
+    pub roi_pct: f64,
+    pub expected_profit_eur: f64,
+    pub expected_roi_pct: f64,
+    pub max_drawdown_eur: f64,
+    pub equity_shape_score: f64,
+    pub oos_brier: f64,
+    pub oos_log_loss: f64,
+    #[serde(default)]
+    pub tracks: Vec<WfoSegmentSummary>,
 }
 
 /// Risultato di un singolo fold temporale del Walk-Forward Optimization.
@@ -245,7 +293,11 @@ pub struct WfoFoldSummary {
     pub oos_brier: f64,
     pub oos_log_loss: f64,
     #[serde(default)]
+    pub equity_shape_score: f64,
+    #[serde(default)]
     pub t2_avg_aggio_pct: Option<f64>,
+    #[serde(default)]
+    pub segment_stats: Vec<WfoSegmentSummary>,
     #[serde(default)]
     pub bet_details: Vec<WfoFoldBetDetail>,
     pub params: ModelParams,
@@ -286,6 +338,8 @@ pub struct ProfitabilityMetrics {
     pub max_drawdown_eur: f64,
     pub max_drawdown_pct: f64,
     pub calmar_ratio: Option<f64>,
+    #[serde(default)]
+    pub equity_shape_score: f64,
     pub win_rate_pct: f64,
     pub avg_winning_odds: Option<f64>,
     pub expectancy_per_bet_eur: f64,
@@ -307,6 +361,10 @@ pub struct WfoResult {
     pub folds: Vec<WfoFoldSummary>,
     pub equity_curve: Vec<EquityPoint>,
     pub metrics: ProfitabilityMetrics,
+    #[serde(default)]
+    pub segment_summaries: Vec<WfoSegmentSummary>,
+    #[serde(default)]
+    pub segment_equity_curves: std::collections::BTreeMap<String, Vec<EquityPoint>>,
     pub recommended_today_params: ModelParams,
     pub today_backtest_start: String,
     pub today_backtest_end: String,
@@ -344,6 +402,8 @@ pub struct WfoUiSettings {
     pub show_ev_line: bool,
     #[serde(default = "default_max_market_weight")]
     pub max_market_weight: f64,
+    #[serde(default = "default_max_bets_per_race_cfg")]
+    pub max_bets_per_race: u32,
 }
 
 impl WfoUiSettings {
@@ -362,6 +422,7 @@ impl WfoUiSettings {
             only_value_bets: cfg.only_value_bets,
             show_ev_line,
             max_market_weight: cfg.max_market_weight,
+            max_bets_per_race: cfg.max_bets_per_race.clamp(1, 10),
         }
     }
 
@@ -378,6 +439,7 @@ impl WfoUiSettings {
         cfg.discipline = self.discipline;
         cfg.only_value_bets = self.only_value_bets;
         cfg.max_market_weight = self.max_market_weight.clamp(0.0, 0.95);
+        cfg.max_bets_per_race = self.max_bets_per_race.clamp(1, 10);
     }
 }
 

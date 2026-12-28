@@ -2,15 +2,19 @@
 
 use chrono::NaiveDate;
 use ippica_contracts::{
-    blend_residual_market_probs, de_vig_odds, encode_going_score, harville_place_probabilities,
+    apply_market_residual, blend_residual_market_probs, de_vig_odds, encode_going_score,
+    encode_layoff_score, encode_sex_bonus, harville_place_probabilities,
     parse_galoppo_margin_lengths, place_slots_for_field, smoothed_rate, softmax,
     weighted_decay_avg, z_scores, Discipline, FeatureBreakdown, ModelParams, PastPerformanceRow,
     RaceContext, RacePrediction, RunnerEntry, RunnerPrediction, StatBreakdownRow, NN_INPUT_DIM,
 };
 use std::collections::HashSet;
 
-/// Calcola le probabilità di vittoria e piazzamento per ogni partente applicando i `ModelParams` forniti.
+/// Calcola le probabilità di vittoria e piazzamento per singola corsa usando esclusivamente il modello dell'ippodromo (se presente).
 pub fn compute_race_predictions(ctx: &RaceContext, params: &ModelParams) -> RacePrediction {
+    let country = ippica_contracts::country_from_track_code(&ctx.race.track_code, ctx.race.is_foreign);
+    let (eff_params, _model_used) = params.effective_for_race(country, ctx.race.discipline, &ctx.race.track_code);
+    let params = &eff_params;
     let (w_form, w_speed, w_apt, w_conn) = params.normalized_weights();
     let w_mkt = params.market_weight.clamp(0.0, 1.0);
     let race = &ctx.race;
@@ -130,97 +134,160 @@ pub fn compute_race_predictions(ctx: &RaceContext, params: &ModelParams) -> Race
     let odds_vec: Vec<Option<f64>> = raws.iter().map(|f| race.runners[f.idx].odds_current).collect();
     let market_probs = de_vig_odds(&odds_vec, 0.90);
 
-    let (scores, stat_probs, final_probs): (Vec<f64>, Vec<f64>, Vec<f64>) = match params.neural_weights.as_ref().filter(|n| n.is_compatible()) {
+    let (scores, stat_probs, final_probs): (Vec<f64>, Vec<f64>, Vec<f64>) = match params.neural_weights_for(race.discipline) {
         Some(nn) => {
             let going_score = encode_going_score(race.going.as_deref(), race.track_type.as_deref()) as f32;
-            let raw_phys_speeds: Vec<Option<f64>> = raws
-                .iter()
-                .map(|rf| {
-                    let run = &race.runners[rf.idx];
-                    match race.discipline {
-                        Discipline::Trotto => rf.km.map(|s| 1000.0 / s.max(40.0)),
-                        Discipline::Galoppo => {
-                            let hist: Vec<f64> = ctx
-                                .horse_performances
-                                .get(&run.horse_id)
-                                .map(|v| {
-                                    v.iter()
-                                        .filter(|p| p.prestazione_key != target_key && p.perf_date.as_deref().map(|d| d < race.meeting_date.as_str()).unwrap_or(true))
-                                        .take(8)
-                                        .filter_map(|p| {
-                                            let fu = p.finish_raw.as_deref().unwrap_or("").trim().to_ascii_uppercase();
-                                            if fu == "RT" || fu == "RIT" {
-                                                return None;
-                                            }
-                                            let len = match p.finish_pos {
-                                                Some(1) => 0.0,
-                                                Some(pos) => p
-                                                    .margin_text
-                                                    .as_deref()
-                                                    .and_then(parse_galoppo_margin_lengths)
-                                                    .unwrap_or((pos.saturating_sub(1) as f64 * 1.5).clamp(0.5, 20.0)),
-                                                None => 15.0,
-                                            };
-                                            Some(-(1.0 + len.clamp(0.0, 25.0)).ln())
-                                        })
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            (!hist.is_empty()).then(|| weighted_decay_avg(&hist, 0.78))
+            let mut raw_phys_speeds = Vec::with_capacity(n_active);
+            let mut raw_mom = Vec::with_capacity(n_active);
+            let mut raw_jsw = Vec::with_capacity(n_active);
+            let mut raw_prof = Vec::with_capacity(n_active);
+            let mut layoff_scores = Vec::with_capacity(n_active);
+            let mut wf_vec = Vec::with_capacity(n_active);
+            let mut whd_vec = Vec::with_capacity(n_active);
+
+            for (k, rf) in raws.iter().enumerate() {
+                let run = &race.runners[rf.idx];
+                let prev_perfs: Vec<&PastPerformanceRow> = ctx
+                    .horse_performances
+                    .get(&run.horse_id)
+                    .map(|v| {
+                        v.iter()
+                            .filter(|p| p.prestazione_key != target_key && p.perf_date.as_deref().map(|d| d < race.meeting_date.as_str()).unwrap_or(true))
+                            .take(8)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                let sp = match race.discipline {
+                    Discipline::Trotto => rf.km.map(|s| 1000.0 / s.max(40.0)),
+                    Discipline::Galoppo => {
+                        let hist: Vec<f64> = prev_perfs
+                            .iter()
+                            .filter_map(|p| {
+                                let fu = p.finish_raw.as_deref().unwrap_or("").trim().to_ascii_uppercase();
+                                if fu == "RT" || fu == "RIT" {
+                                    return None;
+                                }
+                                let len = match p.finish_pos {
+                                    Some(1) => 0.0,
+                                    Some(pos) => p
+                                        .margin_text
+                                        .as_deref()
+                                        .and_then(parse_galoppo_margin_lengths)
+                                        .unwrap_or((pos.saturating_sub(1) as f64 * 1.5).clamp(0.5, 20.0)),
+                                    None => 15.0,
+                                };
+                                Some(-(1.0 + len.clamp(0.0, 25.0)).ln())
+                            })
+                            .collect();
+                        (!hist.is_empty()).then(|| weighted_decay_avg(&hist, 0.78))
+                    }
+                };
+                raw_phys_speeds.push(sp);
+
+                wf_vec.push(match race.discipline {
+                    Discipline::Galoppo => (-(run.weight_kg.unwrap_or(mean_wt) - mean_wt) / 4.0).clamp(-2.8, 2.8),
+                    Discipline::Trotto => {
+                        let ed = run.entry_distance_m.unwrap_or(min_dist);
+                        (-((ed.saturating_sub(min_dist)) as f64) / 20.0).clamp(-2.8, 0.0)
+                    }
+                });
+                whd_vec.push(match race.discipline {
+                    Discipline::Galoppo => {
+                        let prev_wts: Vec<f64> = prev_perfs.iter().filter_map(|p| p.weight_kg).collect();
+                        match (run.weight_kg, (!prev_wts.is_empty()).then(|| weighted_decay_avg(&prev_wts, 0.78))) {
+                            (Some(w), Some(pw)) => (-(w - pw) / 4.0).clamp(-2.8, 2.8),
+                            _ => 0.0,
                         }
                     }
-                })
-                .collect();
+                    Discipline::Trotto => 0.0,
+                });
+
+                layoff_scores.push(encode_layoff_score(rf.layoff));
+
+                let perf_scores: Vec<f64> = prev_perfs
+                    .iter()
+                    .filter(|p| {
+                        let fu = p.finish_raw.as_deref().unwrap_or("").trim().to_ascii_uppercase();
+                        fu != "RT" && fu != "RIT"
+                    })
+                    .map(|p| {
+                        p.finish_pos
+                            .map(|pos| {
+                                let m = p.starters.unwrap_or(10).max(pos).max(2) as f64;
+                                (1.0 - (pos.saturating_sub(1) as f64) / (m - 1.0)).max(0.0).powf(1.2)
+                            })
+                            .unwrap_or(0.05)
+                    })
+                    .collect();
+                let mom = if perf_scores.len() >= 2 {
+                    let last = perf_scores[0];
+                    let prev_mean = perf_scores[1..].iter().sum::<f64>() / (perf_scores.len() - 1) as f64;
+                    last - prev_mean
+                } else {
+                    0.0
+                };
+                raw_mom.push(mom);
+
+                // Allineato a pit_history: su live senza storico driver per singola corsa, jsw resta neutrale (0.0)
+                let _ = k;
+                raw_jsw.push(0.0);
+
+                let age_val = run.age.unwrap_or(if race.discipline == Discipline::Trotto { 5 } else { 4 }) as f64;
+                let sex_b = encode_sex_bonus(run.sex.as_deref(), race.discipline);
+                let prof = match race.discipline {
+                    Discipline::Trotto => {
+                        let non_rt: Vec<_> = prev_perfs
+                            .iter()
+                            .filter(|p| {
+                                let fu = p.finish_raw.as_deref().unwrap_or("").trim().to_ascii_uppercase();
+                                fu != "RT" && fu != "RIT"
+                            })
+                            .collect();
+                        let rp_cnt = non_rt.iter().filter(|p| p.finish_pos.is_none()).count() as f64;
+                        let rp_rate = smoothed_rate(rp_cnt, non_rt.len() as f64, 0.22, 6.0);
+                        -1.5 * rp_rate - 0.08 * (age_val - 5.0).abs() + sex_b
+                    }
+                    Discipline::Galoppo => {
+                        let eq_cur = run.equipment.as_deref().unwrap_or("").trim().to_ascii_uppercase();
+                        let eq_bonus = if !eq_cur.is_empty() { 0.10 } else { 0.0 };
+                        eq_bonus - 0.08 * (age_val - 4.0).abs() + sex_b
+                    }
+                };
+                raw_prof.push(prof);
+            }
+
             let known_sp: Vec<f64> = raw_phys_speeds.iter().flatten().copied().collect();
             let mean_sp = if known_sp.is_empty() { 0.0 } else { known_sp.iter().sum::<f64>() / known_sp.len() as f64 };
             let phys_sz = z_scores(&raw_phys_speeds.iter().map(|s| s.unwrap_or(mean_sp)).collect::<Vec<_>>());
+            let mom_z = z_scores(&raw_mom);
+            let jsw_z = z_scores(&raw_jsw);
+            let prof_z = z_scores(&raw_prof);
+
             let race_x: Vec<[f32; NN_INPUT_DIM]> = (0..n_active)
                 .map(|k| {
-                    let run = &race.runners[raws[k].idx];
-                    let weight_field = match race.discipline {
-                        Discipline::Galoppo => (-(run.weight_kg.unwrap_or(mean_wt) - mean_wt) / 4.0).clamp(-2.8, 2.8),
-                        Discipline::Trotto => {
-                            let ed = run.entry_distance_m.unwrap_or(min_dist);
-                            (-((ed.saturating_sub(min_dist)) as f64) / 20.0).clamp(-2.8, 0.0)
-                        }
-                    };
-                    let weight_hist_delta = match race.discipline {
-                        Discipline::Galoppo => {
-                            let prev_wts: Vec<f64> = ctx
-                                .horse_performances
-                                .get(&run.horse_id)
-                                .map(|v| {
-                                    v.iter()
-                                        .filter(|p| p.prestazione_key != target_key && p.perf_date.as_deref().map(|d| d < race.meeting_date.as_str()).unwrap_or(true))
-                                        .take(8)
-                                        .filter_map(|p| p.weight_kg)
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            match (run.weight_kg, (!prev_wts.is_empty()).then(|| weighted_decay_avg(&prev_wts, 0.78))) {
-                                (Some(w), Some(pw)) => (-(w - pw) / 4.0).clamp(-2.8, 2.8),
-                                _ => 0.0,
-                            }
-                        }
-                        Discipline::Trotto => 0.0,
-                    };
                     [
                         phys_sz[k] as f32,
-                        weight_field as f32,
-                        weight_hist_delta as f32,
+                        wf_vec[k] as f32,
+                        whd_vec[k] as f32,
                         going_score,
                         form_z[k] as f32,
                         speed_z[k] as f32,
                         conn_z[k] as f32,
                         apt_z[k] as f32,
+                        layoff_scores[k] as f32,
+                        mom_z[k] as f32,
+                        jsw_z[k] as f32,
+                        prof_z[k] as f32,
                     ]
                 })
                 .collect();
             let logits = nn.forward_logits(&race_x);
             let temp = params.softmax_temp.max(0.1);
             let ps = if n_active == 1 { vec![1.0] } else { softmax(&logits, temp) };
+            let alpha = (1.0 - w_mkt) * temp;
             let pf = match &market_probs {
-                Some(mp) => blend_residual_market_probs(&logits, mp, temp, w_mkt),
+                Some(mp) => apply_market_residual(&logits, mp, alpha),
                 None => ps.clone(),
             };
             (logits, ps, pf)

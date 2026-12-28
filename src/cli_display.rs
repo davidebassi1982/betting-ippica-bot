@@ -69,15 +69,72 @@ pub fn print_wfo_report(res: &WfoResult) {
         m.max_drawdown_eur, m.max_drawdown_pct,
         m.calmar_ratio.map(|v| format!("{v:.2}")).unwrap_or_else(|| "-".into()),
     );
-    println!("Expectancy/Bet: {:+.2} € | Streak W/L: {}/{} | OOS Brier: {} | OOS LogLoss: {}",
-        m.expectancy_per_bet_eur, m.max_win_streak, m.max_loss_streak,
+    println!("Expectancy/Bet: {:+.2} € | Shape R²: {:+.2} | Ippodromi addestrati: {} | Streak W/L: {}/{} | OOS Brier: {} | OOS LogLoss: {}",
+        m.expectancy_per_bet_eur, m.equity_shape_score,
+        res.recommended_today_params.track_models.len(),
+        m.max_win_streak, m.max_loss_streak,
         m.oos_brier_score.map(|v| format!("{v:.4}")).unwrap_or_else(|| "-".into()),
         m.oos_log_loss.map(|v| format!("{v:.4}")).unwrap_or_else(|| "-".into()),
     );
 
+    if !res.segment_summaries.is_empty() {
+        println!("\n=== Statistiche per Disciplina & Paese (OOS) ===");
+        let mut st = Table::new();
+        st.load_preset(UTF8_FULL_CONDENSED);
+        st.set_header(["Paese", "Disc.", "Modello", "Train/Test", "Win/Bets", "EV €", "Reale €", "ROI R/A", "Max DD", "Shape R²", "Brier"]);
+        for s in &res.segment_summaries {
+            let mdl = if s.model_label.is_empty() {
+                if s.has_dedicated_model { "Dedicato" } else { "Fallback" }
+            } else {
+                s.model_label.as_str()
+            };
+            st.add_row([
+                s.country.clone(),
+                s.discipline.label().to_string(),
+                mdl.to_string(),
+                format!("{}/{}", s.train_races, s.test_races),
+                format!("{}/{}", s.wins, s.bets),
+                format!("{:+.2}", s.expected_profit_eur),
+                format!("{:+.2}", s.profit_eur),
+                format!("{:+.1}/{:+.1}%", s.roi_pct, s.expected_roi_pct),
+                format!("-{:.2}", s.max_drawdown_eur),
+                format!("{:+.2}", s.equity_shape_score),
+                format!("{:.3}", s.oos_brier),
+            ]);
+        }
+        println!("{st}");
+
+        let mut all_tracks: Vec<_> = res.segment_summaries.iter().flat_map(|s| s.tracks.iter()).collect();
+        all_tracks.sort_by(|a, b| {
+            b.bets.cmp(&a.bets)
+                .then_with(|| b.profit_eur.partial_cmp(&a.profit_eur).unwrap_or(std::cmp::Ordering::Equal))
+        });
+        if !all_tracks.is_empty() {
+            println!("\n=== Top 12 Ippodromi per Puntate (OOS) ===");
+            let mut tt = Table::new();
+            tt.load_preset(UTF8_FULL_CONDENSED);
+            tt.set_header(["Ippodromo", "Paese", "Disc.", "Modello", "Win/Bets", "EV €", "Reale €", "ROI R/A", "Shape R²", "Brier"]);
+            for t in all_tracks.into_iter().take(12) {
+                tt.add_row([
+                    t.track_name.clone().unwrap_or_else(|| t.track_code.clone().unwrap_or_default()),
+                    t.country.clone(),
+                    t.discipline.short_label().to_string(),
+                    t.model_label.clone(),
+                    format!("{}/{}", t.wins, t.bets),
+                    format!("{:+.2}", t.expected_profit_eur),
+                    format!("{:+.2}", t.profit_eur),
+                    format!("{:+.1}/{:+.1}%", t.roi_pct, t.expected_roi_pct),
+                    format!("{:+.2}", t.equity_shape_score),
+                    format!("{:.3}", t.oos_brier),
+                ]);
+            }
+            println!("{tt}");
+        }
+    }
+
     let mut table = Table::new();
     table.load_preset(UTF8_FULL_CONDENSED);
-    table.set_header(["Fold", "Backtest", "Previsione OOS", "Gare", "Win/Bets", "Atteso EV", "Reale", "ROI R/A", "Brier"]);
+    table.set_header(["Fold", "Backtest", "Previsione OOS", "Gare", "Win/Bets", "Atteso EV", "Reale", "ROI R/A", "Shape", "Brier"]);
     for f in &res.folds {
         table.add_row([
             if f.is_today_window { format!("#{} *", f.fold_index + 1) } else { format!("#{}", f.fold_index + 1) },
@@ -88,6 +145,7 @@ pub fn print_wfo_report(res: &WfoResult) {
             format!("{:+.2} €", f.expected_profit_eur),
             format!("{:+.2} €", f.profit_eur),
             format!("{:+.1}/{:+.1}%", f.roi_pct, f.expected_roi_pct),
+            format!("{:+.2}", f.equity_shape_score),
             format!("{:.3}", f.oos_brier),
         ]);
     }

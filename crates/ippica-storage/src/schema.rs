@@ -293,6 +293,7 @@ mod tests {
             only_value_bets: true,
             show_ev_line: false,
             max_market_weight: 0.70,
+            max_bets_per_race: 3,
         };
         save_wfo_settings(&conn, &saved, "2026-12-27T22:50:00Z").unwrap();
         let loaded = load_wfo_settings(&conn).unwrap().unwrap();

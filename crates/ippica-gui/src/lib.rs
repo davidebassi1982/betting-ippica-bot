@@ -6,6 +6,7 @@ mod tab_races;
 mod tab_real_bets;
 mod tab_results;
 mod tab_wfo;
+mod wfo_details;
 
 use chrono::{Duration, NaiveDate};
 use eframe::egui::{self, Color32, RichText, Stroke};
@@ -69,7 +70,10 @@ struct IppicaGuiApp {
     wfo_start_initialized: bool,
     wfo_result: Option<WfoResult>,
     wfo_history: Vec<WfoRunRecord>,
+    expanded_wfo_segments: HashSet<String>,
     expanded_wfo_folds: HashSet<usize>,
+    selected_wfo_segment: Option<String>,
+    selected_wfo_fold: Option<usize>,
     chart_mode: u8,
     show_ev_line: bool,
     show_real_line: bool,
@@ -162,7 +166,10 @@ impl IppicaGuiApp {
             wfo_start_initialized: false,
             wfo_result: None,
             wfo_history: Vec::new(),
+            expanded_wfo_segments: HashSet::new(),
             expanded_wfo_folds: HashSet::new(),
+            selected_wfo_segment: None,
+            selected_wfo_fold: None,
             chart_mode: 0,
             show_ev_line: true,
             show_real_line: true,
@@ -263,7 +270,10 @@ impl IppicaGuiApp {
                 GuiEvent::WfoFinished { result, history } => {
                     self.wfo_result = Some(result);
                     self.wfo_history = history;
+                    self.expanded_wfo_segments.clear();
                     self.expanded_wfo_folds.clear();
+                    self.selected_wfo_segment = None;
+                    self.selected_wfo_fold = None;
                     self.wfo_running = false;
                     self.pause_flag.store(false, Ordering::SeqCst);
                     self.stop_flag.store(false, Ordering::SeqCst);
@@ -302,7 +312,10 @@ impl IppicaGuiApp {
                 GuiEvent::WfoReset { active_params, message } => {
                     self.wfo_result = None;
                     self.wfo_history.clear();
+                    self.expanded_wfo_segments.clear();
                     self.expanded_wfo_folds.clear();
+                    self.selected_wfo_segment = None;
+                    self.selected_wfo_fold = None;
                     self.wfo_config = WfoConfig {
                         today_date: self.today_date.clone(),
                         start_date: detect_contiguous_start(&self.archive_overview.synced_dates)
@@ -328,6 +341,9 @@ impl IppicaGuiApp {
                     self.evaluation = None;
                     self.wfo_result = None;
                     self.wfo_history.clear();
+                    self.expanded_wfo_segments.clear();
+                    self.selected_wfo_segment = None;
+                    self.selected_wfo_fold = None;
                     self.selected_race_id = None;
                     self.archive_reset_armed = false;
                     self.wfo_start_initialized = false;
@@ -551,11 +567,19 @@ impl eframe::App for IppicaGuiApp {
                 let wfo_paused = self.pause_flag.load(Ordering::SeqCst);
                 let (action, toggle_pause, stop) = tab_wfo::render_wfo_tab(
                     ui, &mut self.wfo_config, &mut self.wfo_start_input,
-                    self.wfo_result.as_ref(), &self.wfo_history, &mut self.expanded_wfo_folds, &self.real_bets, &self.archive_overview,
+                    self.wfo_result.as_ref(), &self.wfo_history,
+                    &mut self.expanded_wfo_segments, &mut self.expanded_wfo_folds,
+                    &mut self.selected_wfo_segment, &mut self.selected_wfo_fold, &self.real_bets, &self.archive_overview,
                     &self.active_params, &mut self.chart_mode, &mut self.show_ev_line, &mut self.show_real_line, self.busy,
                     self.wfo_running, wfo_paused, self.progress.as_ref(), &self.today_date,
-                    |u, res, real_sum, mode, show_ev, show_real| {
-                        charts::render_wfo_charts(u, res, real_sum, mode, show_ev, show_real)
+                    |u, res, real_sum, sel_seg, mode, show_ev, show_real, chart_h| {
+                        charts::render_wfo_charts(u, res, real_sum, sel_seg, mode, show_ev, show_real, chart_h)
+                    },
+                    |u, res, exp_segs, exp_folds, sel_filter, sel_fold, ev, eff_end, is_busy| {
+                        wfo_details::render_stats_and_folds_side_by_side(
+                            u, res, exp_segs, exp_folds, sel_filter, sel_fold, ev, eff_end, is_busy,
+                            charts::draw_batch_equity_chart,
+                        )
                     },
                 );
                 self.wfo_config.start_date = (!self.wfo_start_input.trim().is_empty())
