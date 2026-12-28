@@ -4,9 +4,83 @@ use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, TableBuilder};
 use ippica_contracts::{
     country_from_track_code, AutobetRequest, AutobetSelection, Discipline, ModelParams,
-    NewRealBet, RacePrediction, RealBetRecord,
+    NewRealBet, RacePrediction, RealBetRecord, RealBetStatus, RunnerPrediction,
 };
 use std::collections::HashMap;
+
+/// Verifica se un cavallo ha già una puntata reale attiva (non `Void`) salvata in `ippica_real_bets.db`.
+fn is_already_real_bet(
+    race: &RacePrediction,
+    p: &RunnerPrediction,
+    saved: &[RealBetRecord],
+) -> bool {
+    saved.iter().any(|b| {
+        if b.status == RealBetStatus::Void {
+            return false;
+        }
+        let same_race = b.race_db_id == Some(race.race_db_id)
+            || (b.race_date == race.meeting_date
+                && b.track_name.eq_ignore_ascii_case(&race.track_name)
+                && b.race_number == race.race_number);
+        if !same_race {
+            return false;
+        }
+        b.horse_id == p.horse_id
+            || (b.saddle_number.is_some() && b.saddle_number == p.saddle_number)
+            || b.horse_name.eq_ignore_ascii_case(&p.horse_name)
+    })
+}
+
+/// Somma lo stake reale già registrato su un singolo partente (escludendo i rimborsi).
+fn saved_stake_for_runner(
+    race: &RacePrediction,
+    p: &RunnerPrediction,
+    saved: &[RealBetRecord],
+) -> f64 {
+    saved
+        .iter()
+        .filter(|b| {
+            if b.status == RealBetStatus::Void {
+                return false;
+            }
+            let same_race = b.race_db_id == Some(race.race_db_id)
+                || (b.race_date == race.meeting_date
+                    && b.track_name.eq_ignore_ascii_case(&race.track_name)
+                    && b.race_number == race.race_number);
+            same_race
+                && (b.horse_id == p.horse_id
+                    || (b.saddle_number.is_some() && b.saddle_number == p.saddle_number)
+                    || b.horse_name.eq_ignore_ascii_case(&p.horse_name))
+        })
+        .map(|b| b.stake_eur)
+        .sum()
+}
+
+/// Costruisce un record `NewRealBet` coerente a partire dalla corsa, dal partente e dallo stake scelto.
+fn make_real_bet(
+    race: &RacePrediction,
+    p: &RunnerPrediction,
+    stake_eur: f64,
+    odds_played: f64,
+) -> NewRealBet {
+    NewRealBet {
+        race_db_id: Some(race.race_db_id),
+        race_date: race.meeting_date.clone(),
+        track_code: race.track_code.clone(),
+        track_name: race.track_name.clone(),
+        country: country_from_track_code(&race.track_code, race.is_foreign).to_string(),
+        discipline: race.discipline,
+        race_number: race.race_number,
+        horse_id: p.horse_id.clone(),
+        horse_name: p.horse_name.clone(),
+        saddle_number: p.saddle_number,
+        model_prob_win: p.prob_win_final,
+        model_edge_pct: p.value_edge_pct,
+        odds_played: odds_played.max(1.01),
+        stake_eur: stake_eur.max(0.5),
+        notes: String::new(),
+    }
+}
 
 /// Formatta la data ISO `YYYY-MM-DD` in forma compatta `DD/MM` per l'elenco corse.
 fn short_date(iso: &str) -> String {
@@ -71,31 +145,48 @@ pub fn render_races_tab(
         ui.add(egui::TextEdit::singleline(search).hint_text("Cerca ippodromo/cavallo...").desired_width(180.0));
     });
 
-    let open_rec_selections: Vec<AutobetSelection> = races
+    let open_rec_pairs: Vec<(&RacePrediction, &RunnerPrediction)> = races
         .iter()
         .filter(|r| !r.has_result)
         .flat_map(|r| {
             r.predictions
                 .iter()
                 .filter(|p| active_params.is_recommended_bet(p))
-                .map(move |p| AutobetSelection {
-                    track_name: r.track_name.clone(),
-                    discipline: r.discipline,
-                    race_number: r.race_number,
-                    saddle_number: p.saddle_number,
-                    horse_name: p.horse_name.clone(),
-                    expected_odds: p.odds_current.or(p.actual_tote_odds),
-                })
+                .map(move |p| (*r, p))
+        })
+        .collect();
+    let excluded_already_bet = open_rec_pairs
+        .iter()
+        .filter(|(r, p)| is_already_real_bet(r, p, saved_real_bets))
+        .count();
+    let open_rec_unbet: Vec<(&RacePrediction, &RunnerPrediction)> = open_rec_pairs
+        .into_iter()
+        .filter(|(r, p)| !is_already_real_bet(r, p, saved_real_bets))
+        .collect();
+    let open_rec_selections: Vec<AutobetSelection> = open_rec_unbet
+        .iter()
+        .map(|(r, p)| AutobetSelection {
+            track_name: r.track_name.clone(),
+            discipline: r.discipline,
+            race_number: r.race_number,
+            saddle_number: p.saddle_number,
+            horse_name: p.horse_name.clone(),
+            expected_odds: p.odds_current.or(p.actual_tote_odds),
         })
         .collect();
 
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             let banner_col = if total_rec_horses > 0 { Color32::LIGHT_GREEN } else { Color32::LIGHT_GRAY };
+            let excl_txt = if excluded_already_bet > 0 {
+                format!(" ({excluded_already_bet} già giocate escluse)")
+            } else {
+                String::new()
+            };
             ui.label(
                 RichText::new(format!(
-                    "★ Puntate consigliate dal modello: {} cavalli in {} corse (su {} visualizzate)",
-                    total_rec_horses, total_rec_races, races.len()
+                    "★ Puntate consigliate: {} cavalli in {} corse{excl_txt}",
+                    total_rec_horses, total_rec_races
                 ))
                 .strong()
                 .color(banner_col),
@@ -124,6 +215,24 @@ pub fn render_races_tab(
                     selections: open_rec_selections,
                     stake_eur: stake_eur.max(1.0),
                 });
+            }
+            if !open_rec_unbet.is_empty() {
+                let mark_txt = format!("Segna consigliate (€{:.0})", stake_eur.max(1.0));
+                if ui
+                    .add_enabled(!busy, egui::Button::new(RichText::new(mark_txt).color(Color32::from_rgb(90, 195, 255)).strong()))
+                    .clicked()
+                {
+                    let batch: Vec<NewRealBet> = open_rec_unbet
+                        .iter()
+                        .map(|(r, p)| {
+                            let odds = p.odds_current.or(p.actual_tote_odds).unwrap_or(2.0).max(1.01);
+                            make_real_bet(r, p, stake_eur.max(1.0), odds)
+                        })
+                        .collect();
+                    if !batch.is_empty() {
+                        save_real_bets = Some(batch);
+                    }
+                }
             }
             if pending_draft_count > 0 {
                 ui.separator();
@@ -192,8 +301,9 @@ pub fn render_races_tab(
             .column(Column::exact(54.0))
             .column(Column::exact(62.0))
             .column(Column::exact(115.0))
+            .column(Column::exact(132.0))
             .header(20.0, |mut h| {
-                for title in ["Data", "Ora", "Paese", "Disc", "Ippodromo", "Corsa", "Part.", "Modello"] {
+                for title in ["Data", "Ora", "Paese", "Disc", "Ippodromo", "Corsa", "Part.", "Modello", "Reali"] {
                     h.col(|ui| { ui.strong(title); });
                 }
             })
@@ -251,6 +361,41 @@ pub fn render_races_tab(
                             };
                             ui.label(RichText::new(txt).color(col).strong());
                         });
+                        row.col(|ui| {
+                            let race_real_sum: f64 = r
+                                .predictions
+                                .iter()
+                                .map(|p| saved_stake_for_runner(r, p, saved_real_bets))
+                                .sum();
+                            let unbet_recs: Vec<&RunnerPrediction> = r
+                                .predictions
+                                .iter()
+                                .filter(|p| active_params.is_recommended_bet(p) && !is_already_real_bet(r, p, saved_real_bets))
+                                .collect();
+                            ui.horizontal(|ui| {
+                                if race_real_sum > 0.0 {
+                                    ui.label(RichText::new(format!("✓€{race_real_sum:.0}")).color(Color32::LIGHT_GREEN).strong());
+                                }
+                                if !unbet_recs.is_empty() && !r.has_result {
+                                    if ui
+                                        .add_enabled(!busy, egui::Button::new(format!("Segna €{:.0}", stake_eur.max(1.0))).small())
+                                        .on_hover_text("Segna le puntate consigliate non ancora giocate di questa corsa")
+                                        .clicked()
+                                    {
+                                        let batch: Vec<NewRealBet> = unbet_recs
+                                            .iter()
+                                            .map(|p| {
+                                                let odds = p.odds_current.or(p.actual_tote_odds).unwrap_or(2.0).max(1.01);
+                                                make_real_bet(r, p, stake_eur.max(1.0), odds)
+                                            })
+                                            .collect();
+                                        save_real_bets = Some(batch);
+                                    }
+                                } else if race_real_sum <= 0.0 {
+                                    ui.label(RichText::new("-").color(Color32::DARK_GRAY));
+                                }
+                            });
+                        });
                     });
                 }
             });
@@ -285,7 +430,7 @@ pub fn render_races_tab(
                     let recs: Vec<AutobetSelection> = race
                         .predictions
                         .iter()
-                        .filter(|p| active_params.is_recommended_bet(p))
+                        .filter(|p| active_params.is_recommended_bet(p) && !is_already_real_bet(race, p, saved_real_bets))
                         .map(|p| AutobetSelection {
                             track_name: race.track_name.clone(),
                             discipline: race.discipline,
@@ -344,7 +489,7 @@ pub fn render_races_tab(
             .column(Column::exact(60.0))
             .column(Column::exact(52.0))
             .column(Column::exact(64.0))
-            .column(Column::exact(140.0))
+            .column(Column::exact(186.0))
             .header(22.0, |mut h| {
                 for title in ["Rk", "N°", "Modello", "Cavallo", "P.Win", "P.Stat", "Quota", "Fair", "Edge", "Arr.", "SNAI", "Puntata Reale €"] {
                     h.col(|ui| { ui.strong(title); });
@@ -421,12 +566,8 @@ pub fn render_races_tab(
                             }
                             let key = (race.race_db_id, p.horse_id.clone());
                             let def_odds = p.odds_current.or(p.actual_tote_odds).unwrap_or(2.0).max(1.01);
-                            let entry = real_drafts.entry(key.clone()).or_insert((0.0, def_odds));
-                            let already_sum: f64 = saved_real_bets
-                                .iter()
-                                .filter(|b| b.race_db_id == Some(race.race_db_id) && b.horse_id == p.horse_id)
-                                .map(|b| b.stake_eur)
-                                .sum();
+                            let entry = real_drafts.entry(key).or_insert((0.0, def_odds));
+                            let already_sum = saved_stake_for_runner(race, p, saved_real_bets);
                             ui.horizontal(|ui| {
                                 ui.add(
                                     egui::DragValue::new(&mut entry.0)
@@ -435,31 +576,22 @@ pub fn render_races_tab(
                                         .prefix("€"),
                                 );
                                 if entry.0 > 0.0 && ui.small_button("Salva").clicked() {
-                                    let bet = NewRealBet {
-                                        race_db_id: Some(race.race_db_id),
-                                        race_date: race.meeting_date.clone(),
-                                        track_code: race.track_code.clone(),
-                                        track_name: race.track_name.clone(),
-                                        country: country_from_track_code(&race.track_code, race.is_foreign).to_string(),
-                                        discipline: race.discipline,
-                                        race_number: race.race_number,
-                                        horse_id: p.horse_id.clone(),
-                                        horse_name: p.horse_name.clone(),
-                                        saddle_number: p.saddle_number,
-                                        model_prob_win: p.prob_win_final,
-                                        model_edge_pct: p.value_edge_pct,
-                                        odds_played: entry.1.max(1.01),
-                                        stake_eur: entry.0,
-                                        notes: String::new(),
-                                    };
+                                    let bet = make_real_bet(race, p, entry.0, entry.1);
                                     entry.0 = 0.0;
                                     save_real_bets = Some(vec![bet]);
                                 } else if already_sum > 0.0 {
                                     ui.label(
-                                        RichText::new(format!("✓{already_sum:.0}€"))
+                                        RichText::new(format!("✓€{already_sum:.0}"))
                                             .size(10.5)
-                                            .color(Color32::LIGHT_GREEN),
+                                            .color(Color32::LIGHT_GREEN)
+                                            .strong(),
                                     );
+                                } else if ui
+                                    .small_button(format!("✓€{:.0}", stake_eur.max(1.0)))
+                                    .on_hover_text("Segna subito come puntata reale con lo stake predefinito")
+                                    .clicked()
+                                {
+                                    save_real_bets = Some(vec![make_real_bet(race, p, stake_eur.max(1.0), entry.1)]);
                                 }
                             });
                         });

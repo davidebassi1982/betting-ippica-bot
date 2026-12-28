@@ -2,9 +2,10 @@
 
 use chrono::NaiveDate;
 use ippica_contracts::{
-    de_vig_odds, harville_place_probabilities, place_slots_for_field, smoothed_rate, softmax,
+    blend_residual_market_probs, de_vig_odds, encode_going_score, harville_place_probabilities,
+    parse_galoppo_margin_lengths, place_slots_for_field, smoothed_rate, softmax,
     weighted_decay_avg, z_scores, Discipline, FeatureBreakdown, ModelParams, PastPerformanceRow,
-    RaceContext, RacePrediction, RunnerEntry, RunnerPrediction, StatBreakdownRow,
+    RaceContext, RacePrediction, RunnerEntry, RunnerPrediction, StatBreakdownRow, NN_INPUT_DIM,
 };
 use std::collections::HashSet;
 
@@ -129,38 +130,100 @@ pub fn compute_race_predictions(ctx: &RaceContext, params: &ModelParams) -> Race
     let odds_vec: Vec<Option<f64>> = raws.iter().map(|f| race.runners[f.idx].odds_current).collect();
     let market_probs = de_vig_odds(&odds_vec, 0.90);
 
-    let (scores, stat_probs, final_probs): (Vec<f64>, Vec<f64>, Vec<f64>) = match &params.neural_weights {
+    let (scores, stat_probs, final_probs): (Vec<f64>, Vec<f64>, Vec<f64>) = match params.neural_weights.as_ref().filter(|n| n.is_compatible()) {
         Some(nn) => {
-            let is_trotto = if race.discipline == Discipline::Trotto { 1.0_f32 } else { 0.0_f32 };
-            let log_field = (n_active.max(1) as f32).ln();
-            let is_foreign = if race.is_foreign { 1.0_f32 } else { 0.0_f32 };
-            let centered_lm: Vec<f32> = match &market_probs {
-                Some(mp) => {
-                    let logs: Vec<f32> = mp.iter().map(|&p| p.max(1e-6).ln() as f32).collect();
-                    let mean = logs.iter().sum::<f32>() / logs.len().max(1) as f32;
-                    logs.into_iter().map(|l| (l - mean).clamp(-4.0, 4.0)).collect()
-                }
-                None => vec![0.0_f32; n_active],
-            };
-            let stat_x: Vec<[f32; 8]> = (0..n_active)
-                .map(|k| [form_z[k] as f32, speed_z[k] as f32, apt_z[k] as f32, conn_z[k] as f32, 0.0, is_trotto, log_field, is_foreign])
+            let going_score = encode_going_score(race.going.as_deref(), race.track_type.as_deref()) as f32;
+            let raw_phys_speeds: Vec<Option<f64>> = raws
+                .iter()
+                .map(|rf| {
+                    let run = &race.runners[rf.idx];
+                    match race.discipline {
+                        Discipline::Trotto => rf.km.map(|s| 1000.0 / s.max(40.0)),
+                        Discipline::Galoppo => {
+                            let hist: Vec<f64> = ctx
+                                .horse_performances
+                                .get(&run.horse_id)
+                                .map(|v| {
+                                    v.iter()
+                                        .filter(|p| p.prestazione_key != target_key && p.perf_date.as_deref().map(|d| d < race.meeting_date.as_str()).unwrap_or(true))
+                                        .take(8)
+                                        .filter_map(|p| {
+                                            let fu = p.finish_raw.as_deref().unwrap_or("").trim().to_ascii_uppercase();
+                                            if fu == "RT" || fu == "RIT" {
+                                                return None;
+                                            }
+                                            let len = match p.finish_pos {
+                                                Some(1) => 0.0,
+                                                Some(pos) => p
+                                                    .margin_text
+                                                    .as_deref()
+                                                    .and_then(parse_galoppo_margin_lengths)
+                                                    .unwrap_or((pos.saturating_sub(1) as f64 * 1.5).clamp(0.5, 20.0)),
+                                                None => 15.0,
+                                            };
+                                            Some(-(1.0 + len.clamp(0.0, 25.0)).ln())
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            (!hist.is_empty()).then(|| weighted_decay_avg(&hist, 0.78))
+                        }
+                    }
+                })
                 .collect();
-            let full_x: Vec<[f32; 8]> = (0..n_active)
-                .map(|k| [form_z[k] as f32, speed_z[k] as f32, apt_z[k] as f32, conn_z[k] as f32, centered_lm[k], is_trotto, log_field, is_foreign])
+            let known_sp: Vec<f64> = raw_phys_speeds.iter().flatten().copied().collect();
+            let mean_sp = if known_sp.is_empty() { 0.0 } else { known_sp.iter().sum::<f64>() / known_sp.len() as f64 };
+            let phys_sz = z_scores(&raw_phys_speeds.iter().map(|s| s.unwrap_or(mean_sp)).collect::<Vec<_>>());
+            let race_x: Vec<[f32; NN_INPUT_DIM]> = (0..n_active)
+                .map(|k| {
+                    let run = &race.runners[raws[k].idx];
+                    let weight_field = match race.discipline {
+                        Discipline::Galoppo => (-(run.weight_kg.unwrap_or(mean_wt) - mean_wt) / 4.0).clamp(-2.8, 2.8),
+                        Discipline::Trotto => {
+                            let ed = run.entry_distance_m.unwrap_or(min_dist);
+                            (-((ed.saturating_sub(min_dist)) as f64) / 20.0).clamp(-2.8, 0.0)
+                        }
+                    };
+                    let weight_hist_delta = match race.discipline {
+                        Discipline::Galoppo => {
+                            let prev_wts: Vec<f64> = ctx
+                                .horse_performances
+                                .get(&run.horse_id)
+                                .map(|v| {
+                                    v.iter()
+                                        .filter(|p| p.prestazione_key != target_key && p.perf_date.as_deref().map(|d| d < race.meeting_date.as_str()).unwrap_or(true))
+                                        .take(8)
+                                        .filter_map(|p| p.weight_kg)
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            match (run.weight_kg, (!prev_wts.is_empty()).then(|| weighted_decay_avg(&prev_wts, 0.78))) {
+                                (Some(w), Some(pw)) => (-(w - pw) / 4.0).clamp(-2.8, 2.8),
+                                _ => 0.0,
+                            }
+                        }
+                        Discipline::Trotto => 0.0,
+                    };
+                    [
+                        phys_sz[k] as f32,
+                        weight_field as f32,
+                        weight_hist_delta as f32,
+                        going_score,
+                        form_z[k] as f32,
+                        speed_z[k] as f32,
+                        conn_z[k] as f32,
+                        apt_z[k] as f32,
+                    ]
+                })
                 .collect();
-            let full_logits = nn.forward_logits(&full_x);
+            let logits = nn.forward_logits(&race_x);
             let temp = params.softmax_temp.max(0.1);
-            let ps = if n_active == 1 { vec![1.0] } else { softmax(&nn.forward_logits(&stat_x), temp) };
-            let p_nn = if n_active == 1 { vec![1.0] } else { softmax(&full_logits, temp) };
+            let ps = if n_active == 1 { vec![1.0] } else { softmax(&logits, temp) };
             let pf = match &market_probs {
-                Some(mp) if w_mkt > 0.0 => {
-                    let raw: Vec<f64> = p_nn.iter().zip(mp.iter()).map(|(&a, &b)| a.max(1e-9).powf(1.0 - w_mkt) * b.max(1e-9).powf(w_mkt)).collect();
-                    let s: f64 = raw.iter().sum();
-                    raw.into_iter().map(|v| v / s.max(1e-12)).collect()
-                }
-                _ => p_nn,
+                Some(mp) => blend_residual_market_probs(&logits, mp, temp, w_mkt),
+                None => ps.clone(),
             };
-            (full_logits, ps, pf)
+            (logits, ps, pf)
         }
         None => {
             let sc: Vec<f64> = (0..n_active)
@@ -168,12 +231,8 @@ pub fn compute_race_predictions(ctx: &RaceContext, params: &ModelParams) -> Race
                 .collect();
             let ps = if n_active == 1 { vec![1.0] } else { softmax(&sc, params.softmax_temp) };
             let pf = match &market_probs {
-                Some(mp) if w_mkt > 0.0 => {
-                    let raw: Vec<f64> = ps.iter().zip(mp.iter()).map(|(&a, &b)| a.max(1e-9).powf(1.0 - w_mkt) * b.max(1e-9).powf(w_mkt)).collect();
-                    let s: f64 = raw.iter().sum();
-                    raw.into_iter().map(|v| v / s.max(1e-12)).collect()
-                }
-                _ => ps.clone(),
+                Some(mp) => blend_residual_market_probs(&sc, mp, params.softmax_temp, w_mkt),
+                None => ps.clone(),
             };
             (sc, ps, pf)
         }

@@ -15,7 +15,7 @@ use ippica_contracts::{
     PastPerformanceRow, RacePrediction, RealBetPerformanceSummary, SyncProgress, WfoConfig,
     WfoResult, WfoRunRecord, WfoUiSettings,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -69,6 +69,7 @@ struct IppicaGuiApp {
     wfo_start_initialized: bool,
     wfo_result: Option<WfoResult>,
     wfo_history: Vec<WfoRunRecord>,
+    expanded_wfo_folds: HashSet<usize>,
     chart_mode: u8,
     show_ev_line: bool,
     show_real_line: bool,
@@ -161,6 +162,7 @@ impl IppicaGuiApp {
             wfo_start_initialized: false,
             wfo_result: None,
             wfo_history: Vec::new(),
+            expanded_wfo_folds: HashSet::new(),
             chart_mode: 0,
             show_ev_line: true,
             show_real_line: true,
@@ -261,6 +263,7 @@ impl IppicaGuiApp {
                 GuiEvent::WfoFinished { result, history } => {
                     self.wfo_result = Some(result);
                     self.wfo_history = history;
+                    self.expanded_wfo_folds.clear();
                     self.wfo_running = false;
                     self.pause_flag.store(false, Ordering::SeqCst);
                     self.stop_flag.store(false, Ordering::SeqCst);
@@ -299,6 +302,7 @@ impl IppicaGuiApp {
                 GuiEvent::WfoReset { active_params, message } => {
                     self.wfo_result = None;
                     self.wfo_history.clear();
+                    self.expanded_wfo_folds.clear();
                     self.wfo_config = WfoConfig {
                         today_date: self.today_date.clone(),
                         start_date: detect_contiguous_start(&self.archive_overview.synced_dates)
@@ -412,7 +416,7 @@ impl IppicaGuiApp {
             }
             if ui.add_enabled(!self.busy, egui::Button::new("Sync Completo")).clicked() {
                 self.busy = true;
-                let _ = self.cmd_tx.send(GuiCommand::SyncFull { giorno: "oggi".into(), params: self.active_params.clone() });
+                let _ = self.cmd_tx.send(GuiCommand::SyncFull { giorno: "tutti".into(), params: self.active_params.clone() });
             }
             if self.wfo_running {
                 let paused = self.pause_flag.load(Ordering::SeqCst);
@@ -547,7 +551,7 @@ impl eframe::App for IppicaGuiApp {
                 let wfo_paused = self.pause_flag.load(Ordering::SeqCst);
                 let (action, toggle_pause, stop) = tab_wfo::render_wfo_tab(
                     ui, &mut self.wfo_config, &mut self.wfo_start_input,
-                    self.wfo_result.as_ref(), &self.wfo_history, &self.real_bets, &self.archive_overview,
+                    self.wfo_result.as_ref(), &self.wfo_history, &mut self.expanded_wfo_folds, &self.real_bets, &self.archive_overview,
                     &self.active_params, &mut self.chart_mode, &mut self.show_ev_line, &mut self.show_real_line, self.busy,
                     self.wfo_running, wfo_paused, self.progress.as_ref(), &self.today_date,
                     |u, res, real_sum, mode, show_ev, show_real| {

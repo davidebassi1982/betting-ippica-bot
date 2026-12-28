@@ -3,15 +3,20 @@
 use crate::domain::Discipline;
 use serde::{Deserialize, Serialize};
 
-/// Dimensione del vettore di feature in ingresso alla rete neurale MLP.
+/// Dimensione del vettore di feature PIT per cavallo in ingresso alla rete Self-Attention.
 pub const NN_INPUT_DIM: usize = 8;
-/// Numero di neuroni nello strato nascosto della rete neurale MLP.
-pub const NN_HIDDEN_DIM: usize = 32;
-/// Numero totale di parametri (`W1` + `b1` + `W2` + `b2` + `W_skip`).
+/// Dimensione latente (`d_model`) del blocco Self-Attention 1-Head.
+pub const NN_HIDDEN_DIM: usize = 8;
+/// Numero totale di parametri (`W_enc` + `b_enc` + `W_Q` + `W_K` + `W_V` + `w_out_h` + `w_out_c` + `b_out` + `w_skip`).
 pub const NN_PARAM_COUNT: usize =
-    NN_HIDDEN_DIM * NN_INPUT_DIM + NN_HIDDEN_DIM + NN_HIDDEN_DIM + 1 + NN_INPUT_DIM;
+    NN_HIDDEN_DIM * NN_INPUT_DIM
+        + NN_HIDDEN_DIM
+        + 3 * NN_HIDDEN_DIM * NN_HIDDEN_DIM
+        + 2 * NN_HIDDEN_DIM
+        + 1
+        + NN_INPUT_DIM;
 
-/// Pesi serializzabili di una rete neurale residuale MLP `8 -> 32 (SiLU) -> 1 + skip`.
+/// Pesi serializzabili di una rete neurale Race-Level Self-Attention 1-Head (`(N × 8) -> N`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct NeuralWeights {
     pub input_dim: usize,
@@ -20,21 +25,41 @@ pub struct NeuralWeights {
 }
 
 impl NeuralWeights {
-    /// Inizializza in modo deterministico i pesi della rete con skip lineare sensibile alle feature principali.
+    /// Verifica che i pesi serializzati corrispondano all'architettura Self-Attention corrente.
+    pub fn is_compatible(&self) -> bool {
+        self.input_dim == NN_INPUT_DIM
+            && self.hidden_dim == NN_HIDDEN_DIM
+            && self.weights.len() == NN_PARAM_COUNT
+    }
+
+    /// Inizializza in modo deterministico i pesi della rete Self-Attention 1-Head con skip fisico.
     pub fn init_deterministic() -> Self {
         let mut weights = vec![0.0_f32; NN_PARAM_COUNT];
-        for j in 0..NN_HIDDEN_DIM {
-            for i in 0..NN_INPUT_DIM {
-                let idx = j * NN_INPUT_DIM + i;
-                weights[idx] = ((idx as f32 * 0.731 + 0.17).sin()) * 0.14;
-            }
-            weights[NN_HIDDEN_DIM * NN_INPUT_DIM + NN_HIDDEN_DIM + j] =
-                ((j as f32 * 1.19 + 0.41).sin()) * 0.08;
+        let b_enc_off = NN_HIDDEN_DIM * NN_INPUT_DIM;
+        let wq_off = b_enc_off + NN_HIDDEN_DIM;
+        let wk_off = wq_off + NN_HIDDEN_DIM * NN_HIDDEN_DIM;
+        let wv_off = wk_off + NN_HIDDEN_DIM * NN_HIDDEN_DIM;
+        let w_out_h_off = wv_off + NN_HIDDEN_DIM * NN_HIDDEN_DIM;
+        let w_out_c_off = w_out_h_off + NN_HIDDEN_DIM;
+        let b_out_off = w_out_c_off + NN_HIDDEN_DIM;
+        let skip_off = b_out_off + 1;
+
+        for idx in 0..b_enc_off {
+            weights[idx] = ((idx as f32 * 0.731 + 0.17).sin()) * 0.22;
         }
-        let skip_base = NN_HIDDEN_DIM * NN_INPUT_DIM + NN_HIDDEN_DIM + NN_HIDDEN_DIM + 1;
-        let skip_init = [0.30_f32, 0.28, 0.20, 0.22, 0.45, 0.0, 0.0, 0.0];
+        for o in 0..NN_HIDDEN_DIM {
+            for d in 0..NN_HIDDEN_DIM {
+                let k = o * NN_HIDDEN_DIM + d;
+                weights[wq_off + k] = ((k as f32 * 0.913 + 0.23).sin()) * 0.18;
+                weights[wk_off + k] = ((k as f32 * 1.071 + 0.59).sin()) * 0.18;
+                weights[wv_off + k] = ((k as f32 * 0.619 + 0.83).sin()) * 0.18;
+            }
+            weights[w_out_h_off + o] = ((o as f32 * 1.19 + 0.41).sin()) * 0.10;
+            weights[w_out_c_off + o] = ((o as f32 * 1.43 + 0.77).sin()) * 0.10;
+        }
+        let skip_init = [0.40_f32, 0.16, 0.12, 0.0, 0.32, 0.28, 0.22, 0.14];
         for (i, &v) in skip_init.iter().enumerate() {
-            weights[skip_base + i] = v;
+            weights[skip_off + i] = v;
         }
         Self {
             input_dim: NN_INPUT_DIM,
@@ -43,36 +68,90 @@ impl NeuralWeights {
         }
     }
 
-    /// Esegue la forward pass della rete neurale su tutti i partenti di una corsa restituendo i logit.
+    /// Esegue la forward pass Self-Attention 1-Head sull'intera corsa restituendo i logit equivarianti per tutti i partenti.
     pub fn forward_logits(&self, runner_feats: &[[f32; NN_INPUT_DIM]]) -> Vec<f64> {
-        if self.weights.len() < NN_PARAM_COUNT {
-            return vec![0.0; runner_feats.len()];
+        let n = runner_feats.len();
+        if n == 0 || !self.is_compatible() {
+            return vec![0.0; n];
         }
-        let b1_off = NN_HIDDEN_DIM * NN_INPUT_DIM;
-        let w2_off = b1_off + NN_HIDDEN_DIM;
-        let b2_off = w2_off + NN_HIDDEN_DIM;
-        let skip_off = b2_off + 1;
+        let w = &self.weights;
+        let b_enc_off = NN_HIDDEN_DIM * NN_INPUT_DIM;
+        let wq_off = b_enc_off + NN_HIDDEN_DIM;
+        let wk_off = wq_off + NN_HIDDEN_DIM * NN_HIDDEN_DIM;
+        let wv_off = wk_off + NN_HIDDEN_DIM * NN_HIDDEN_DIM;
+        let w_out_h_off = wv_off + NN_HIDDEN_DIM * NN_HIDDEN_DIM;
+        let w_out_c_off = w_out_h_off + NN_HIDDEN_DIM;
+        let b_out_off = w_out_c_off + NN_HIDDEN_DIM;
+        let skip_off = b_out_off + 1;
+        let scale = 1.0_f32 / (NN_HIDDEN_DIM as f32).sqrt();
 
-        runner_feats
-            .iter()
-            .map(|x| {
-                let mut acc = self.weights[b2_off];
-                for j in 0..NN_HIDDEN_DIM {
-                    let row = j * NN_INPUT_DIM;
-                    let mut z = self.weights[b1_off + j];
-                    for i in 0..NN_INPUT_DIM {
-                        z += self.weights[row + i] * x[i];
-                    }
-                    let sig = 1.0_f32 / (1.0_f32 + (-z.clamp(-16.0, 16.0)).exp());
-                    let h = z * sig;
-                    acc += self.weights[w2_off + j] * h;
+        let mut h = vec![[0.0_f32; NN_HIDDEN_DIM]; n];
+        let mut q = vec![[0.0_f32; NN_HIDDEN_DIM]; n];
+        let mut k = vec![[0.0_f32; NN_HIDDEN_DIM]; n];
+        let mut v = vec![[0.0_f32; NN_HIDDEN_DIM]; n];
+
+        for (ri, x) in runner_feats.iter().enumerate() {
+            for d in 0..NN_HIDDEN_DIM {
+                let mut z = w[b_enc_off + d];
+                for c in 0..NN_INPUT_DIM {
+                    z += w[d * NN_INPUT_DIM + c] * x[c];
                 }
-                for i in 0..NN_INPUT_DIM {
-                    acc += self.weights[skip_off + i] * x[i];
+                let zc = z.clamp(-16.0, 16.0);
+                h[ri][d] = zc / (1.0_f32 + (-zc).exp());
+            }
+            for o in 0..NN_HIDDEN_DIM {
+                let row = o * NN_HIDDEN_DIM;
+                let (mut sq, mut sk, mut sv) = (0.0_f32, 0.0_f32, 0.0_f32);
+                for d in 0..NN_HIDDEN_DIM {
+                    let hd = h[ri][d];
+                    sq += w[wq_off + row + d] * hd;
+                    sk += w[wk_off + row + d] * hd;
+                    sv += w[wv_off + row + d] * hd;
                 }
-                acc as f64
-            })
-            .collect()
+                q[ri][o] = sq;
+                k[ri][o] = sk;
+                v[ri][o] = sv;
+            }
+        }
+
+        let mut out = vec![0.0_f64; n];
+        let mut scores = vec![0.0_f32; n];
+        for i in 0..n {
+            let mut max_s = f32::NEG_INFINITY;
+            for j in 0..n {
+                let mut dot = 0.0_f32;
+                for o in 0..NN_HIDDEN_DIM {
+                    dot += q[i][o] * k[j][o];
+                }
+                let s = dot * scale;
+                scores[j] = s;
+                if s > max_s {
+                    max_s = s;
+                }
+            }
+            let mut sum_e = 0.0_f32;
+            for s in &mut scores {
+                *s = (*s - max_s).exp();
+                sum_e += *s;
+            }
+            let inv_sum = 1.0_f32 / sum_e.max(1e-12);
+            let mut ctx = [0.0_f32; NN_HIDDEN_DIM];
+            for j in 0..n {
+                let a = scores[j] * inv_sum;
+                for o in 0..NN_HIDDEN_DIM {
+                    ctx[o] += a * v[j][o];
+                }
+            }
+            let mut acc = w[b_out_off];
+            for o in 0..NN_HIDDEN_DIM {
+                acc += w[w_out_h_off + o] * h[i][o] + w[w_out_c_off + o] * ctx[o];
+            }
+            for c in 0..NN_INPUT_DIM {
+                acc += w[skip_off + c] * runner_feats[i][c];
+            }
+            out[i] = acc as f64;
+        }
+        out
     }
 }
 
@@ -347,13 +426,28 @@ mod tests {
     fn test_neural_forward_monotonic() {
         let nn = NeuralWeights::init_deterministic();
         assert_eq!(nn.weights.len(), NN_PARAM_COUNT);
+        assert!(nn.is_compatible());
         let feats = [
-            [1.5_f32, 1.2, 0.8, 0.6, 0.4, 0.0, 2.0, 0.0],
-            [-1.2_f32, -1.0, -0.5, -0.5, -0.4, 0.0, 2.0, 0.0],
+            [1.5_f32, 0.8, 0.6, 0.0, 1.1, 0.9, 0.7, 0.4],
+            [-1.2_f32, -0.5, -0.5, 0.0, -0.9, -0.7, -0.5, -0.3],
         ];
         let logits = nn.forward_logits(&feats);
         assert_eq!(logits.len(), 2);
         assert!(logits[0].is_finite() && logits[1].is_finite());
         assert!(logits[0] > logits[1]);
+    }
+
+    /// Verifica che la Self-Attention 1-Head sia strettamente equivariante alle permutazioni dei partenti.
+    #[test]
+    fn test_neural_attention_permutation_equivariant() {
+        let nn = NeuralWeights::init_deterministic();
+        let a = [1.2_f32, 0.4, 0.5, 0.5, 0.8, 0.6, 0.3, 0.2];
+        let b = [-0.7_f32, -0.2, -0.1, 0.5, -0.5, -0.4, -0.2, -0.1];
+        let c = [0.3_f32, -0.6, 0.2, 0.5, 0.2, -0.1, 0.4, -0.3];
+        let out_abc = nn.forward_logits(&[a, b, c]);
+        let out_cab = nn.forward_logits(&[c, a, b]);
+        assert!((out_abc[0] - out_cab[1]).abs() < 1e-6);
+        assert!((out_abc[1] - out_cab[2]).abs() < 1e-6);
+        assert!((out_abc[2] - out_cab[0]).abs() < 1e-6);
     }
 }

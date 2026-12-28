@@ -292,6 +292,7 @@ mod tests {
             discipline: Some(Discipline::Trotto),
             only_value_bets: true,
             show_ev_line: false,
+            max_market_weight: 0.70,
         };
         save_wfo_settings(&conn, &saved, "2026-12-27T22:50:00Z").unwrap();
         let loaded = load_wfo_settings(&conn).unwrap().unwrap();

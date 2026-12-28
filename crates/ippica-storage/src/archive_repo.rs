@@ -212,9 +212,9 @@ pub fn load_historical_races(
         "SELECT race_id, horse_id, horse_name, saddle_number, draw_stall, is_scratched,
                 entry_distance_m, weight_kg, rating_current, odds_current, actual_tote_odds,
                 actual_finish_pos, driver_jockey_slug, driver_jockey_name, trainer_slug,
-                trainer_name, recent_form_code
+                trainer_name, recent_form_code, actual_time_or_margin
          FROM race_entries
-         ORDER BY race_id ASC, COALESCE(saddle_number, 999) ASC",
+         ORDER BY race_id ASC, horse_id ASC",
     )?;
     for row in r_stmt.query_map([], |r| {
         let rid: i64 = r.get(0)?;
@@ -229,6 +229,7 @@ pub fn load_historical_races(
             weight_kg: r.get(7)?, rating_current: r.get(8)?,
             odds_pre_race: r.get(9)?, actual_tote_odds: r.get(10)?,
             actual_finish_pos: r.get::<_, Option<i64>>(11)?.map(|v| v as u32),
+            actual_time_or_margin: r.get(17)?,
             driver_jockey_key: dj_key, trainer_key: tr_key, recent_form_code: r.get(16)?,
         }))
     })? {

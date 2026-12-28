@@ -264,6 +264,7 @@ fn main() -> Result<()> {
                 model_kind: if a.linear { WfoModelKind::LinearGrid } else { WfoModelKind::NeuralGpu },
                 nn_epochs: a.nn_epochs,
                 nn_learning_rate: 0.015,
+                max_market_weight: a.max_market_weight.clamp(0.0, 0.95),
             };
             let pause = std::sync::atomic::AtomicBool::new(false);
             let stop = std::sync::atomic::AtomicBool::new(false);

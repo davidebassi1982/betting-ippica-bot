@@ -177,6 +177,67 @@ pub fn parse_iso_date(raw: &str) -> Result<NaiveDate> {
     }
 }
 
+/// Converte i distacchi del Galoppo SNAI (es. `"1/2"`, `"3 1/4"`, `"T."`, `"INC."`, `"LONT."`) in lunghezze.
+/// Restituisce `None` per tempi gara con due punti (es. `"1.33.9"`) o stringhe non valide.
+pub fn parse_galoppo_margin_lengths(raw: &str) -> Option<f64> {
+    let up = normalize_ws(raw).to_ascii_uppercase().replace(',', ".");
+    if up.is_empty() || up == "-" {
+        return None;
+    }
+    match up.as_str() {
+        "N." | "N" | "NS" | "NASO" | "M.N." => return Some(0.05),
+        "M." | "M" | "MUSO" | "SHD" => return Some(0.08),
+        "C.T." | "CT" => return Some(0.15),
+        "T." | "T" | "TESTA" | "HD" => return Some(0.25),
+        "C.INC." | "CINC" | "C.I." => return Some(0.30),
+        "INC." | "INC" | "INCOLL." | "NK" => return Some(0.40),
+        "LONT." | "LONT" | "DIST." | "DIST" | "D." => return Some(20.0),
+        _ => {}
+    }
+    if up.matches('.').count() >= 2 {
+        return None;
+    }
+    if up.contains('/') {
+        let parts: Vec<&str> = up.split_whitespace().collect();
+        let val = match parts.as_slice() {
+            [frac] => {
+                let (num, den) = frac.split_once('/')?;
+                num.trim().parse::<f64>().ok()? / den.trim().parse::<f64>().ok()?.max(1.0)
+            }
+            [whole, frac] => {
+                let w = whole.parse::<f64>().ok()?;
+                let (num, den) = frac.split_once('/')?;
+                w + num.trim().parse::<f64>().ok()? / den.trim().parse::<f64>().ok()?.max(1.0)
+            }
+            _ => return None,
+        };
+        return (val.is_finite() && (0.0..=30.0).contains(&val)).then_some(val);
+    }
+    if let Ok(v) = up.parse::<f64>() {
+        return (v.is_finite() && (0.0..=30.0).contains(&v)).then_some(v);
+    }
+    None
+}
+
+/// Codifica la condizione del terreno (`going` e `track_type`) in un indice continuo `[-0.5, +1.0]`.
+pub fn encode_going_score(going: Option<&str>, track_type: Option<&str>) -> f64 {
+    let combined = format!("{} {}", going.unwrap_or(""), track_type.unwrap_or("")).to_ascii_lowercase();
+    if combined.trim().is_empty() {
+        return 0.0;
+    }
+    if combined.contains("l. pesante") || combined.contains("l.pesante") || combined.contains("good to soft") {
+        0.5
+    } else if combined.contains("pesante") || combined.contains("heavy") {
+        1.0
+    } else if combined.contains("morbido") || combined.contains("soft") {
+        0.5
+    } else if combined.contains("good to firm") || combined.contains("duro") || combined.contains("firm") {
+        -0.5
+    } else {
+        0.0
+    }
+}
+
 /// Sottrae `years` anni solari da una data gestendo in sicurezza il 29 febbraio.
 pub fn subtract_years(date: NaiveDate, years: u32) -> NaiveDate {
     use chrono::Datelike;
@@ -221,5 +282,23 @@ mod tests {
             parse_bio_code("cgr4"),
             (Some("c".into()), Some("gr".into()), Some(4))
         );
+    }
+
+    /// Verifica la conversione in lunghezze dei distacchi Galoppo e la codifica della condizione terreno.
+    #[test]
+    fn test_galoppo_margins_and_going() {
+        assert_eq!(parse_galoppo_margin_lengths("1/2"), Some(0.5));
+        assert_eq!(parse_galoppo_margin_lengths("3 1/4"), Some(3.25));
+        assert_eq!(parse_galoppo_margin_lengths("T."), Some(0.25));
+        assert_eq!(parse_galoppo_margin_lengths("C.INC."), Some(0.30));
+        assert_eq!(parse_galoppo_margin_lengths("LONT."), Some(20.0));
+        assert_eq!(parse_galoppo_margin_lengths("1.33.9"), None);
+        assert_eq!(encode_going_score(Some("Pesante"), None), 1.0);
+        assert_eq!(encode_going_score(Some("M. Pesante"), None), 1.0);
+        assert_eq!(encode_going_score(Some("L. Pesante"), None), 0.5);
+        assert_eq!(encode_going_score(Some("Morbido"), None), 0.5);
+        assert_eq!(encode_going_score(Some("Buono"), None), 0.0);
+        assert_eq!(encode_going_score(Some("Duro"), None), -0.5);
+        assert_eq!(encode_going_score(None, None), 0.0);
     }
 }

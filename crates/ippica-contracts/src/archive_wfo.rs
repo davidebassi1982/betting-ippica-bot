@@ -60,6 +60,8 @@ pub struct HistoricalRunnerRecord {
     pub odds_pre_race: Option<f64>,
     pub actual_tote_odds: Option<f64>,
     pub actual_finish_pos: Option<u32>,
+    #[serde(default)]
+    pub actual_time_or_margin: Option<String>,
     pub driver_jockey_key: Option<String>,
     pub trainer_key: Option<String>,
     pub recent_form_code: Option<String>,
@@ -111,6 +113,8 @@ pub struct WfoConfig {
     pub nn_epochs: u32,
     #[serde(default = "default_nn_lr")]
     pub nn_learning_rate: f32,
+    #[serde(default = "default_max_market_weight")]
+    pub max_market_weight: f64,
 }
 
 /// Epoche predefinite di addestramento per la rete neurale GPU.
@@ -121,6 +125,11 @@ fn default_nn_epochs() -> u32 {
 /// Learning rate predefinito per l'ottimizzatore Adam della rete neurale GPU.
 fn default_nn_lr() -> f32 {
     0.015
+}
+
+/// Limite superiore predefinito per il peso del mercato nel blending residuo.
+fn default_max_market_weight() -> f64 {
+    0.70
 }
 
 impl Default for WfoConfig {
@@ -140,6 +149,7 @@ impl Default for WfoConfig {
             model_kind: WfoModelKind::NeuralGpu,
             nn_epochs: default_nn_epochs(),
             nn_learning_rate: default_nn_lr(),
+            max_market_weight: default_max_market_weight(),
         }
     }
 }
@@ -192,6 +202,26 @@ pub fn compute_wfo_windows(start: &str, today: &str, backtest_days: u32, predict
     out
 }
 
+/// Dettaglio di una singola puntata suggerita e valutata nel periodo OOS di un batch WFO.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WfoFoldBetDetail {
+    pub race_date: String,
+    pub track_name: String,
+    pub country: String,
+    pub discipline: Discipline,
+    pub race_number: u32,
+    pub horse_name: String,
+    pub saddle_number: Option<u32>,
+    pub odds: f64,
+    pub prob_win_pct: f64,
+    pub edge_pct: f64,
+    pub stake_eur: f64,
+    pub expected_profit_eur: f64,
+    pub profit_eur: f64,
+    pub won: bool,
+    pub actual_finish_pos: Option<u32>,
+}
+
 /// Risultato di un singolo fold temporale del Walk-Forward Optimization.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WfoFoldSummary {
@@ -214,6 +244,10 @@ pub struct WfoFoldSummary {
     pub expected_roi_pct: f64,
     pub oos_brier: f64,
     pub oos_log_loss: f64,
+    #[serde(default)]
+    pub t2_avg_aggio_pct: Option<f64>,
+    #[serde(default)]
+    pub bet_details: Vec<WfoFoldBetDetail>,
     pub params: ModelParams,
 }
 
@@ -308,6 +342,8 @@ pub struct WfoUiSettings {
     pub only_value_bets: bool,
     #[serde(default = "default_true")]
     pub show_ev_line: bool,
+    #[serde(default = "default_max_market_weight")]
+    pub max_market_weight: f64,
 }
 
 impl WfoUiSettings {
@@ -325,6 +361,7 @@ impl WfoUiSettings {
             discipline: cfg.discipline,
             only_value_bets: cfg.only_value_bets,
             show_ev_line,
+            max_market_weight: cfg.max_market_weight,
         }
     }
 
@@ -340,6 +377,7 @@ impl WfoUiSettings {
         cfg.country = self.country.clone();
         cfg.discipline = self.discipline;
         cfg.only_value_bets = self.only_value_bets;
+        cfg.max_market_weight = self.max_market_weight.clamp(0.0, 0.95);
     }
 }
 

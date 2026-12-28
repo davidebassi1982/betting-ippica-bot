@@ -141,12 +141,25 @@ pub fn sync_live_day(
     progress(SyncProgress { stage: "partenti".into(), done: 0, total: 1, message: "Download indice /partenti...".into() });
     let idx_items = api.http_fetch_batch(&HttpBatchRequest { urls: vec![format!("{BASE_URL}/partenti")], concurrency: 1, delay_ms })?;
     let idx_html = idx_items.first().and_then(|i| i.html.as_deref()).unwrap_or("");
+    let all_sections = giorno.eq_ignore_ascii_case("tutti");
     let meetings: Vec<_> = api
         .parse_partenti_index(&ParseIndexRequest { html: idx_html.into(), base_url: BASE_URL.into() })?
         .into_iter()
-        .filter(|m| m.section.eq_ignore_ascii_case(giorno))
+        .filter(|m| {
+            if all_sections {
+                matches!(m.section.as_str(), "oggi" | "domani" | "dichiarati")
+            } else {
+                m.section.eq_ignore_ascii_case(giorno)
+            }
+        })
         .collect();
-    let target_date = meetings.first().map(|m| m.meeting_date.clone()).unwrap_or_else(|| today.clone());
+    let mut synced_dates: Vec<String> = meetings.iter().map(|m| m.meeting_date.clone()).collect();
+    synced_dates.sort();
+    synced_dates.dedup();
+    if synced_dates.is_empty() {
+        synced_dates.push(today.clone());
+    }
+    let target_date = synced_dates.first().cloned().unwrap_or_else(|| today.clone());
 
     let m_urls: Vec<String> = meetings.iter().map(|m| m.url.clone()).collect();
     let m_pages = api.http_fetch_batch(&HttpBatchRequest { urls: m_urls, concurrency, delay_ms })?;
@@ -204,17 +217,24 @@ pub fn sync_live_day(
             }
         }
     }
-    let _ = api.storage_call("sync_race_metadata", json!({ "date": target_date }));
-    if giorno.eq_ignore_ascii_case("oggi") {
+    for d in &synced_dates {
+        let _ = api.storage_call("sync_race_metadata", json!({ "date": d }));
+    }
+    if all_sections || giorno.eq_ignore_ascii_case("oggi") {
         let _ = sync_results_fast(api, concurrency, delay_ms, progress);
     }
     let params = load_active_params(api);
-    let contexts = api.storage_load_contexts(&target_date, &DbFilter::default())?;
-    let preds = api.quant_predict_races(&contexts, &params)?;
-    for rp in &preds {
-        let _ = api.storage_call("save_race_predictions", json!({ "prediction": rp, "computed_at": now }));
+    let mut total_races = 0usize;
+    for d in &synced_dates {
+        let contexts = api.storage_load_contexts(d, &DbFilter::default())?;
+        let preds = api.quant_predict_races(&contexts, &params)?;
+        total_races += preds.len();
+        for rp in &preds {
+            let _ = api.storage_call("save_race_predictions", json!({ "prediction": rp, "computed_at": now }));
+        }
     }
-    Ok((target_date, format!("Sync completo terminato ({} corse elaborate)", preds.len())))
+    let display_date = if synced_dates.iter().any(|d| d == &today) { today } else { target_date };
+    Ok((display_date, format!("Sync completo terminato ({} corse su {} giornate)", total_races, synced_dates.len())))
 }
 
 /// Sincronizza l'archivio storico `/risultati/{YYYY-MM-DD}` a ritroso da `to_date` verso `from_date`, con stop immediato.
@@ -343,7 +363,7 @@ pub fn run_wfo_and_persist(
     });
     let raw = api.storage_call("load_historical_races", json!({
         "scope": config.scope, "discipline": config.discipline, "country": config.country,
-        "from_date": config.start_date, "to_date": config.today_date
+        "from_date": serde_json::Value::Null, "to_date": serde_json::Value::Null
     }))?;
     let races: Vec<HistoricalRaceRecord> = serde_json::from_value(raw)?;
     let mut result = api.quant_run_wfo_controlled(&races, config, pause_flag, stop_flag, progress)?;

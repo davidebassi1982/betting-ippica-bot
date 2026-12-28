@@ -284,33 +284,88 @@ pub fn build_snai_injection_js(req: &AutobetRequest) -> String {
 
   let stakeNote = '';
   if (inserted > 0) {{
-    let cartModal = document.querySelector('app-global-cart-modal > app-cart-modal');
-    if (!cartModal || cartModal.offsetParent === null) {{
-      const ticketBtn = Array.from(document.querySelectorAll('button'))
-        .find((b) => norm(b.innerText || '').startsWith('biglietto'));
-      if (ticketBtn) {{ ticketBtn.click(); await sleep(450); }}
-    }}
-    const stakeInput = await waitFor(() => document.querySelector('app-bet-cart app-amount-control input[readonly][inputmode="none"], app-bet-cart app-amount-control input'), 2500);
-    if (stakeInput) {{
-      const ctrl = stakeInput.closest('app-amount-control');
-      const allBtns = ctrl ? Array.from(ctrl.querySelectorAll('button')) : [];
-      const btnPlus10 = allBtns.find((b) => (b.innerText || '').trim() === '+10');
-      const btnMinus10 = allBtns.find((b) => (b.innerText || '').trim() === '-10');
-      const btnPlus1 = allBtns.find((b) => b.querySelector('app-icon[name="add"]'));
-      const btnMinus1 = allBtns.find((b) => b.querySelector('app-icon[name="minus"]'));
-      for (let step = 0; step < 40; step++) {{
-        const cur = parseInt((stakeInput.value || '0').replace(/[^0-9]/g, ''), 10) || 0;
-        const diff = targetStake - cur;
-        if (diff === 0) break;
-        if (diff >= 10 && btnPlus10) btnPlus10.click();
-        else if (diff <= -10 && btnMinus10) btnMinus10.click();
+    const parseStake = (inp) => {{
+      const raw = ((inp && inp.value) || '0').toString().trim().replace(',', '.').replace(/[^0-9.]/g, '');
+      const n = parseFloat(raw);
+      return Number.isFinite(n) ? Math.round(n) : 0;
+    }};
+
+    async function setAmountControl(ctrl, desired) {{
+      const input = ctrl ? ctrl.querySelector('input') : null;
+      if (!input) return null;
+      const btns = Array.from(ctrl.querySelectorAll('button'));
+      const btnMinus10 = btns.find((b) => (b.innerText || '').trim() === '-10') || btns[0];
+      const btnMinus1 = btns.find((b) => b.querySelector('app-icon[name="minus"]')) || btns[1];
+      const btnPlus1 = btns.find((b) => b.querySelector('app-icon[name="add"]')) || btns[2];
+      const btnPlus10 = btns.find((b) => (b.innerText || '').trim() === '+10') || btns[3];
+
+      let prev = parseStake(input);
+      let stuck = 0;
+      for (let step = 0; step < 80; step++) {{
+        const cur = parseStake(input);
+        const diff = desired - cur;
+        if (diff === 0) return cur;
+        if (diff >= 6 && btnPlus10) btnPlus10.click();
+        else if (diff <= -6 && btnMinus10) btnMinus10.click();
         else if (diff > 0 && btnPlus1) btnPlus1.click();
         else if (diff < 0 && btnMinus1) btnMinus1.click();
         else break;
-        await sleep(60);
+        await sleep(90);
+        const after = parseStake(input);
+        if (after === prev) {{
+          stuck += 1;
+          if (stuck >= 3) break;
+        }} else {{
+          stuck = 0;
+        }}
+        prev = after;
       }}
-      const finalVal = (stakeInput.value || '').trim();
-      stakeNote = ` | Importo schedina: €${{finalVal}}`;
+      return parseStake(input);
+    }}
+
+    const cartVisible = () => {{
+      const modal = document.querySelector('app-global-cart-modal > app-cart-modal');
+      if (modal && modal.offsetParent !== null) return true;
+      const docked = document.querySelector('app-bet-cart app-amount-control');
+      return !!(docked && docked.offsetParent !== null);
+    }};
+
+    if (!cartVisible()) {{
+      const ticketBtn = Array.from(document.querySelectorAll('button'))
+        .find((b) => norm(b.innerText || '').startsWith('biglietto'));
+      if (ticketBtn) {{ ticketBtn.click(); await sleep(500); }}
+    }}
+
+    await waitFor(() => document.querySelector('app-bet-cart app-amount-control, app-cart-biglietti-subgroup-bar, app-amount-control'), 3500);
+
+    const sysBtn = document.querySelector('app-cart-biglietti-subgroup-bar app-cart-biglietti-subgroup-button[value="SISTEMA"] button');
+    if (inserted >= 2 && sysBtn) {{
+      sysBtn.click();
+      await sleep(450);
+      const controls = Array.from(document.querySelectorAll('app-cart-modal app-amount-control, app-bet-cart app-amount-control, app-amount-control'));
+      if (controls.length > 0) {{
+        let singolaCtrl = controls.find((c) => {{
+          const row = c.closest('div.flex, li, section, tr') || c.parentElement?.parentElement;
+          return row && norm(row.innerText || '').includes('singola');
+        }}) || controls[0];
+        const finalSingola = await setAmountControl(singolaCtrl, targetStake);
+        for (const other of controls) {{
+          if (other !== singolaCtrl) {{
+            await setAmountControl(other, 0);
+          }}
+        }}
+        stakeNote = ` | Importo Singola: €${{finalSingola ?? '?'}} (target €${{targetStake}})`;
+      }} else {{
+        stakeNote = ' | Controllo importo Sistema non trovato';
+      }}
+    }} else {{
+      const stakeCtrl = await waitFor(() => document.querySelector('app-bet-cart app-amount-control, app-cart-modal app-amount-control, app-amount-control'), 2500);
+      if (stakeCtrl) {{
+        const finalVal = await setAmountControl(stakeCtrl, targetStake);
+        stakeNote = ` | Importo schedina: €${{finalVal ?? '?'}} (target €${{targetStake}})`;
+      }} else {{
+        stakeNote = ' | Controllo importo schedina non trovato';
+      }}
     }}
   }}
 
@@ -348,6 +403,9 @@ mod tests {
         assert!(js.contains("app-race-horse-list-item"));
         assert!(js.contains("app-bet-odds-button"));
         assert!(js.contains("app-amount-control"));
+        assert!(js.contains("SISTEMA"));
+        assert!(js.contains("singola"));
+        assert!(js.contains("setAmountControl"));
         assert!(js.contains("Varenne Test"));
         assert!(js.contains("const targetStake = 10;"));
         assert!(!js.to_ascii_lowercase().contains("scommetti"));

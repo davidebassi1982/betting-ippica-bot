@@ -59,6 +59,41 @@ pub fn softmax(logits: &[f64], temperature: f64) -> Vec<f64> {
     exps.into_iter().map(|e| e / sum.max(1e-12)).collect()
 }
 
+/// Combina i logit della rete fisica come residuo centrato sopra `ln(p_mkt)` preservando la pendenza favorito-outsider.
+pub fn blend_residual_market_probs(
+    logits: &[f64],
+    market_probs: &[f64],
+    temperature: f64,
+    market_weight: f64,
+) -> Vec<f64> {
+    let n = logits.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 {
+        return vec![1.0];
+    }
+    let w_mkt = market_weight.clamp(0.0, 1.0);
+    if w_mkt <= 0.0 {
+        return softmax(logits, temperature);
+    }
+    if w_mkt >= 1.0 || market_probs.len() != n {
+        let sum: f64 = market_probs.iter().copied().sum();
+        if sum > 1e-12 && market_probs.len() == n {
+            return market_probs.iter().map(|&p| p / sum).collect();
+        }
+        return softmax(logits, temperature);
+    }
+    let mean_l = logits.iter().sum::<f64>() / n as f64;
+    let beta = (1.0 - w_mkt) * temperature.max(0.05);
+    let comb: Vec<f64> = logits
+        .iter()
+        .zip(market_probs.iter())
+        .map(|(&l, &mp)| mp.max(1e-9).ln() + beta * (l - mean_l))
+        .collect();
+    softmax(&comb, 1.0)
+}
+
 /// Formula esatta di Harville per la probabilità di piazzamento nei primi `k` (1, 2 o 3).
 pub fn harville_place_probabilities(win_probs: &[f64], k: usize) -> Vec<f64> {
     let n = win_probs.len();
@@ -153,5 +188,23 @@ mod tests {
         let full = vec![Some(2.0), Some(3.0), Some(6.0)];
         let probs = de_vig_odds(&full, 0.90).unwrap();
         assert!((probs.iter().sum::<f64>() - 1.0).abs() < 1e-9);
+    }
+
+    /// Verifica che il blending residuo ancorato al mercato non distorca la curva favorito-outsider.
+    #[test]
+    fn test_blend_residual_market_probs() {
+        let mkt = vec![0.50, 0.30, 0.20];
+        let eq = blend_residual_market_probs(&[0.5, 0.5, 0.5], &mkt, 1.2, 0.70);
+        for (a, b) in eq.iter().zip(mkt.iter()) {
+            assert!((a - b).abs() < 1e-9, "Logit uguali devono restituire il mercato esatto");
+        }
+        let boosted = blend_residual_market_probs(&[1.2, 0.5, 0.5], &mkt, 1.0, 0.70);
+        assert!(boosted[0] > eq[0]);
+        assert!((boosted.iter().sum::<f64>() - 1.0).abs() < 1e-9);
+        let pure = blend_residual_market_probs(&[1.2, 0.5, -0.3], &mkt, 1.3, 0.0);
+        let sm = softmax(&[1.2, 0.5, -0.3], 1.3);
+        for (a, b) in pure.iter().zip(sm.iter()) {
+            assert!((a - b).abs() < 1e-9);
+        }
     }
 }

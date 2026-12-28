@@ -133,6 +133,9 @@ pub struct WfoArgs {
     /// Numero di epoche di addestramento per la rete neurale GPU.
     #[arg(long, default_value_t = 120)]
     pub nn_epochs: u32,
+    /// Peso massimo assegnabile al mercato nel blending residuo (`0.0..=0.95`).
+    #[arg(long, default_value_t = 0.70)]
+    pub max_market_weight: f64,
 }
 
 /// Parametri per report offline da database SQLite.

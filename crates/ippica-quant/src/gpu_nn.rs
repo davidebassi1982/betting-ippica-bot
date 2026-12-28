@@ -1,5 +1,5 @@
-//! Addestramento su GPU (WGSL / `wgpu`) di una rete neurale residuale MLP `8 -> 32 -> 1 + skip`
-//! con fallback CPU identico nel caso non sia presente un adattatore GPU.
+//! Addestramento su GPU (WGSL / `wgpu`) di una rete neurale Race-Level
+//! Self-Attention 1-Head (`(N × 8) -> N`, 289 parametri) con fallback CPU identico.
 
 use bytemuck::{Pod, Zeroable};
 use ippica_contracts::{NeuralWeights, NN_HIDDEN_DIM, NN_INPUT_DIM, NN_PARAM_COUNT};
@@ -9,6 +9,17 @@ use wgpu::util::DeviceExt;
 const MAX_RUNNERS_PER_RACE: usize = 40;
 const MAX_GPU_RACES: usize = 40_000;
 const L2_DECAY: f32 = 1e-3;
+const ATTN_SCALE: f32 = 0.353_553_38_f32; // 1.0 / sqrt(8.0)
+
+const W_ENC_OFF: usize = 0;
+const B_ENC_OFF: usize = 64;
+const W_Q_OFF: usize = 72;
+const W_K_OFF: usize = 136;
+const W_V_OFF: usize = 200;
+const W_OUT_H_OFF: usize = 264;
+const W_OUT_C_OFF: usize = 272;
+const B_OUT_OFF: usize = 280;
+const SKIP_OFF: usize = 281;
 
 const WGSL_SHADER: &str = r#"
 struct TrainParams {
@@ -22,7 +33,7 @@ struct RaceMeta {
     offset: u32,
     count: u32,
     winner_rel: u32,
-    _pad: u32,
+    weight: f32,
 }
 
 @group(0) @binding(0) var<uniform> params: TrainParams;
@@ -34,12 +45,18 @@ struct RaceMeta {
 @group(0) @binding(6) var<storage, read_write> adam_v: array<f32>;
 
 const IN_DIM: u32 = 8u;
-const HID_DIM: u32 = 32u;
-const B1_OFF: u32 = 256u;
-const W2_OFF: u32 = 288u;
-const B2_OFF: u32 = 320u;
-const SKIP_OFF: u32 = 321u;
-const P_COUNT: u32 = 329u;
+const HID_DIM: u32 = 8u;
+const W_ENC_OFF: u32 = 0u;
+const B_ENC_OFF: u32 = 64u;
+const W_Q_OFF: u32 = 72u;
+const W_K_OFF: u32 = 136u;
+const W_V_OFF: u32 = 200u;
+const W_OUT_H_OFF: u32 = 264u;
+const W_OUT_C_OFF: u32 = 272u;
+const B_OUT_OFF: u32 = 280u;
+const SKIP_OFF: u32 = 281u;
+const P_COUNT: u32 = 289u;
+const SCALE: f32 = 0.35355339;
 
 @compute @workgroup_size(64)
 fn grad_race(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -50,62 +67,211 @@ fn grad_race(@builtin(global_invocation_id) gid: vec3<u32>) {
         per_race_grads[g_base + p] = 0.0;
     }
     let rmeta = races[r];
-    if (rmeta.count == 0u || rmeta.count > 40u || rmeta.winner_rel >= rmeta.count) { return; }
+    let cnt = rmeta.count;
+    if (cnt == 0u || cnt > 40u || rmeta.winner_rel >= cnt) { return; }
 
+    var h_arr: array<f32, 320>;
+    var q_arr: array<f32, 320>;
+    var k_arr: array<f32, 320>;
+    var v_arr: array<f32, 320>;
+    var dq_arr: array<f32, 320>;
+    var dk_arr: array<f32, 320>;
+    var dv_arr: array<f32, 320>;
     var logits: array<f32, 40>;
-    var max_logit: f32 = -1e30;
-    for (var k = 0u; k < rmeta.count; k = k + 1u) {
-        let f_base = (rmeta.offset + k) * IN_DIM;
-        var acc = theta[B2_OFF];
-        for (var j = 0u; j < HID_DIM; j = j + 1u) {
-            let row = j * IN_DIM;
-            var z = theta[B1_OFF + j];
-            for (var i = 0u; i < IN_DIM; i = i + 1u) {
-                z = z + theta[row + i] * feats[f_base + i];
+    var d_logits: array<f32, 40>;
+    var alpha: array<f32, 40>;
+    var d_alpha: array<f32, 40>;
+
+    // 1) Encoder condiviso e proiezioni Q, K, V
+    for (var ri = 0u; ri < cnt; ri = ri + 1u) {
+        let f_base = (rmeta.offset + ri) * IN_DIM;
+        let h_base = ri * HID_DIM;
+        for (var d = 0u; d < HID_DIM; d = d + 1u) {
+            var z = theta[B_ENC_OFF + d];
+            for (var c = 0u; c < IN_DIM; c = c + 1u) {
+                z = z + theta[W_ENC_OFF + d * IN_DIM + c] * feats[f_base + c];
             }
             let zc = clamp(z, -16.0, 16.0);
             let sig = 1.0 / (1.0 + exp(-zc));
-            acc = acc + theta[W2_OFF + j] * (zc * sig);
+            h_arr[h_base + d] = zc * sig;
         }
-        for (var i = 0u; i < IN_DIM; i = i + 1u) {
-            acc = acc + theta[SKIP_OFF + i] * feats[f_base + i];
+        for (var o = 0u; o < HID_DIM; o = o + 1u) {
+            let row = o * HID_DIM;
+            var sq = 0.0;
+            var sk = 0.0;
+            var sv = 0.0;
+            for (var d = 0u; d < HID_DIM; d = d + 1u) {
+                let hd = h_arr[h_base + d];
+                sq = sq + theta[W_Q_OFF + row + d] * hd;
+                sk = sk + theta[W_K_OFF + row + d] * hd;
+                sv = sv + theta[W_V_OFF + row + d] * hd;
+            }
+            q_arr[h_base + o] = sq;
+            k_arr[h_base + o] = sk;
+            v_arr[h_base + o] = sv;
+            dq_arr[h_base + o] = 0.0;
+            dk_arr[h_base + o] = 0.0;
+            dv_arr[h_base + o] = 0.0;
         }
-        logits[k] = acc;
+    }
+
+    // 2) Forward Self-Attention 1-Head e logit per tutta la corsa
+    var max_logit: f32 = -1e30;
+    for (var i = 0u; i < cnt; i = i + 1u) {
+        let qi = i * HID_DIM;
+        var max_s: f32 = -1e30;
+        for (var j = 0u; j < cnt; j = j + 1u) {
+            let kj = j * HID_DIM;
+            var dot: f32 = 0.0;
+            for (var o = 0u; o < HID_DIM; o = o + 1u) {
+                dot = dot + q_arr[qi + o] * k_arr[kj + o];
+            }
+            let s = dot * SCALE;
+            alpha[j] = s;
+            if (s > max_s) { max_s = s; }
+        }
+        var sum_e: f32 = 0.0;
+        for (var j = 0u; j < cnt; j = j + 1u) {
+            let e = exp(alpha[j] - max_s);
+            alpha[j] = e;
+            sum_e = sum_e + e;
+        }
+        let inv_se = 1.0 / max(sum_e, 1e-12);
+        var ctx: array<f32, 8>;
+        for (var o = 0u; o < HID_DIM; o = o + 1u) { ctx[o] = 0.0; }
+        for (var j = 0u; j < cnt; j = j + 1u) {
+            let a = alpha[j] * inv_se;
+            let vj = j * HID_DIM;
+            for (var o = 0u; o < HID_DIM; o = o + 1u) {
+                ctx[o] = ctx[o] + a * v_arr[vj + o];
+            }
+        }
+        var acc = theta[B_OUT_OFF];
+        let f_base = (rmeta.offset + i) * IN_DIM;
+        for (var o = 0u; o < HID_DIM; o = o + 1u) {
+            acc = acc + theta[W_OUT_H_OFF + o] * h_arr[qi + o] + theta[W_OUT_C_OFF + o] * ctx[o];
+        }
+        for (var c = 0u; c < IN_DIM; c = c + 1u) {
+            acc = acc + theta[SKIP_OFF + c] * feats[f_base + c];
+        }
+        logits[i] = acc;
         if (acc > max_logit) { max_logit = acc; }
     }
 
-    var sum_exp: f32 = 0.0;
-    for (var k = 0u; k < rmeta.count; k = k + 1u) {
-        sum_exp = sum_exp + exp(logits[k] - max_logit);
+    // 3) Softmax cross-entropy gradient
+    var sum_l: f32 = 0.0;
+    for (var i = 0u; i < cnt; i = i + 1u) {
+        sum_l = sum_l + exp(logits[i] - max_logit);
     }
-    let inv_sum = 1.0 / max(sum_exp, 1e-12);
+    let inv_sl = 1.0 / max(sum_l, 1e-12);
+    for (var i = 0u; i < cnt; i = i + 1u) {
+        let prob = exp(logits[i] - max_logit) * inv_sl;
+        let y_val = select(0.0, 1.0, i == rmeta.winner_rel);
+        d_logits[i] = (prob - y_val) * rmeta.weight;
+    }
 
-    for (var k = 0u; k < rmeta.count; k = k + 1u) {
-        let prob = exp(logits[k] - max_logit) * inv_sum;
-        let y_val = select(0.0, 1.0, k == rmeta.winner_rel);
-        let d_logit = prob - y_val;
-        let f_base = (rmeta.offset + k) * IN_DIM;
-        per_race_grads[g_base + B2_OFF] = per_race_grads[g_base + B2_OFF] + d_logit;
-        for (var i = 0u; i < IN_DIM; i = i + 1u) {
-            let xi = feats[f_base + i];
-            per_race_grads[g_base + SKIP_OFF + i] = per_race_grads[g_base + SKIP_OFF + i] + d_logit * xi;
+    // 4) Backward attraverso head di uscita e blocco Self-Attention
+    for (var i = 0u; i < cnt; i = i + 1u) {
+        let qi = i * HID_DIM;
+        let dl = d_logits[i];
+        let f_base = (rmeta.offset + i) * IN_DIM;
+        per_race_grads[g_base + B_OUT_OFF] = per_race_grads[g_base + B_OUT_OFF] + dl;
+        for (var c = 0u; c < IN_DIM; c = c + 1u) {
+            per_race_grads[g_base + SKIP_OFF + c] = per_race_grads[g_base + SKIP_OFF + c] + dl * feats[f_base + c];
         }
-        for (var j = 0u; j < HID_DIM; j = j + 1u) {
-            let row = j * IN_DIM;
-            var z = theta[B1_OFF + j];
-            for (var i = 0u; i < IN_DIM; i = i + 1u) {
-                z = z + theta[row + i] * feats[f_base + i];
+
+        var max_s: f32 = -1e30;
+        for (var j = 0u; j < cnt; j = j + 1u) {
+            let kj = j * HID_DIM;
+            var dot: f32 = 0.0;
+            for (var o = 0u; o < HID_DIM; o = o + 1u) {
+                dot = dot + q_arr[qi + o] * k_arr[kj + o];
+            }
+            let s = dot * SCALE;
+            alpha[j] = s;
+            if (s > max_s) { max_s = s; }
+        }
+        var sum_e: f32 = 0.0;
+        for (var j = 0u; j < cnt; j = j + 1u) {
+            let e = exp(alpha[j] - max_s);
+            alpha[j] = e;
+            sum_e = sum_e + e;
+        }
+        let inv_se = 1.0 / max(sum_e, 1e-12);
+        var ctx: array<f32, 8>;
+        var d_ctx: array<f32, 8>;
+        for (var o = 0u; o < HID_DIM; o = o + 1u) {
+            ctx[o] = 0.0;
+            d_ctx[o] = dl * theta[W_OUT_C_OFF + o];
+        }
+        for (var j = 0u; j < cnt; j = j + 1u) {
+            let a = alpha[j] * inv_se;
+            alpha[j] = a;
+            let vj = j * HID_DIM;
+            var da: f32 = 0.0;
+            for (var o = 0u; o < HID_DIM; o = o + 1u) {
+                let vo = v_arr[vj + o];
+                ctx[o] = ctx[o] + a * vo;
+                da = da + d_ctx[o] * vo;
+                dv_arr[vj + o] = dv_arr[vj + o] + a * d_ctx[o];
+            }
+            d_alpha[j] = da;
+        }
+        for (var o = 0u; o < HID_DIM; o = o + 1u) {
+            per_race_grads[g_base + W_OUT_H_OFF + o] = per_race_grads[g_base + W_OUT_H_OFF + o] + dl * h_arr[qi + o];
+            per_race_grads[g_base + W_OUT_C_OFF + o] = per_race_grads[g_base + W_OUT_C_OFF + o] + dl * ctx[o];
+        }
+        var dot_a_da: f32 = 0.0;
+        for (var j = 0u; j < cnt; j = j + 1u) {
+            dot_a_da = dot_a_da + alpha[j] * d_alpha[j];
+        }
+        for (var j = 0u; j < cnt; j = j + 1u) {
+            let d_s = alpha[j] * (d_alpha[j] - dot_a_da) * SCALE;
+            let kj = j * HID_DIM;
+            for (var o = 0u; o < HID_DIM; o = o + 1u) {
+                dq_arr[qi + o] = dq_arr[qi + o] + d_s * k_arr[kj + o];
+                dk_arr[kj + o] = dk_arr[kj + o] + d_s * q_arr[qi + o];
+            }
+        }
+    }
+
+    // 5) Backward attraverso W_Q, W_K, W_V ed encoder SiLU
+    for (var ri = 0u; ri < cnt; ri = ri + 1u) {
+        let hb = ri * HID_DIM;
+        for (var o = 0u; o < HID_DIM; o = o + 1u) {
+            let row = o * HID_DIM;
+            let dqo = dq_arr[hb + o];
+            let dko = dk_arr[hb + o];
+            let dvo = dv_arr[hb + o];
+            for (var d = 0u; d < HID_DIM; d = d + 1u) {
+                let hd = h_arr[hb + d];
+                per_race_grads[g_base + W_Q_OFF + row + d] = per_race_grads[g_base + W_Q_OFF + row + d] + dqo * hd;
+                per_race_grads[g_base + W_K_OFF + row + d] = per_race_grads[g_base + W_K_OFF + row + d] + dko * hd;
+                per_race_grads[g_base + W_V_OFF + row + d] = per_race_grads[g_base + W_V_OFF + row + d] + dvo * hd;
+            }
+        }
+        let f_base = (rmeta.offset + ri) * IN_DIM;
+        for (var d = 0u; d < HID_DIM; d = d + 1u) {
+            var dh = d_logits[ri] * theta[W_OUT_H_OFF + d];
+            for (var o = 0u; o < HID_DIM; o = o + 1u) {
+                let row = o * HID_DIM;
+                dh = dh
+                    + theta[W_Q_OFF + row + d] * dq_arr[hb + o]
+                    + theta[W_K_OFF + row + d] * dk_arr[hb + o]
+                    + theta[W_V_OFF + row + d] * dv_arr[hb + o];
+            }
+            var z = theta[B_ENC_OFF + d];
+            for (var c = 0u; c < IN_DIM; c = c + 1u) {
+                z = z + theta[W_ENC_OFF + d * IN_DIM + c] * feats[f_base + c];
             }
             let zc = clamp(z, -16.0, 16.0);
             let sig = 1.0 / (1.0 + exp(-zc));
-            let silu_z = zc * sig;
             let dsilu = sig * (1.0 + zc * (1.0 - sig));
-            per_race_grads[g_base + W2_OFF + j] = per_race_grads[g_base + W2_OFF + j] + d_logit * silu_z;
-            let dz = d_logit * theta[W2_OFF + j] * dsilu;
-            per_race_grads[g_base + B1_OFF + j] = per_race_grads[g_base + B1_OFF + j] + dz;
-            for (var i = 0u; i < IN_DIM; i = i + 1u) {
-                let xi = feats[f_base + i];
-                per_race_grads[g_base + row + i] = per_race_grads[g_base + row + i] + dz * xi;
+            let dz = dh * dsilu;
+            per_race_grads[g_base + B_ENC_OFF + d] = per_race_grads[g_base + B_ENC_OFF + d] + dz;
+            for (var c = 0u; c < IN_DIM; c = c + 1u) {
+                per_race_grads[g_base + W_ENC_OFF + d * IN_DIM + c] =
+                    per_race_grads[g_base + W_ENC_OFF + d * IN_DIM + c] + dz * feats[f_base + c];
             }
         }
     }
@@ -114,13 +280,13 @@ fn grad_race(@builtin(global_invocation_id) gid: vec3<u32>) {
 @compute @workgroup_size(64)
 fn reduce_adam(@builtin(global_invocation_id) gid: vec3<u32>) {
     let p = gid.x;
-    if (p >= P_COUNT) { return; }
+    if (p >= P_COUNT || p == B_OUT_OFF || p == SKIP_OFF + 3u) { return; }
     var g: f32 = 0.0;
     for (var r = 0u; r < params.num_races; r = r + 1u) {
         g = g + per_race_grads[r * P_COUNT + p];
     }
     g = g / max(f32(params.num_races), 1.0);
-    let is_bias = (p >= B1_OFF && p < W2_OFF) || p == B2_OFF;
+    let is_bias = (p >= B_ENC_OFF && p < W_Q_OFF) || p == B_OUT_OFF;
     if (!is_bias) {
         g = g + params.l2 * theta[p];
     }
@@ -145,7 +311,7 @@ struct GpuRaceMeta {
     offset: u32,
     count: u32,
     winner_rel: u32,
-    _pad: u32,
+    weight: f32,
 }
 
 /// Uniform buffer con gli iperparametri dell'epoca corrente su GPU.
@@ -183,7 +349,7 @@ fn init_gpu_runtime() -> Option<GpuRuntime> {
     .ok()?;
 
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("ippica_nn_wgsl"),
+        label: Some("ippica_attn_wgsl"),
         source: wgpu::ShaderSource::Wgsl(WGSL_SHADER.into()),
     });
     let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
@@ -202,7 +368,7 @@ fn init_gpu_runtime() -> Option<GpuRuntime> {
         min_binding_size: None,
     };
     let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("nn_bgl"),
+        label: Some("attn_bgl"),
         entries: &[
             entry(0, buf_ty(true, true)),
             entry(1, buf_ty(true, false)),
@@ -214,7 +380,7 @@ fn init_gpu_runtime() -> Option<GpuRuntime> {
         ],
     });
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("nn_pl"),
+        label: Some("attn_pl"),
         bind_group_layouts: &[&bgl],
         push_constant_ranges: &[],
     });
@@ -230,7 +396,7 @@ fn init_gpu_runtime() -> Option<GpuRuntime> {
     };
     let grad_pipeline = mk_pipe("grad_race_pipe", "grad_race");
     let adam_pipeline = mk_pipe("reduce_adam_pipe", "reduce_adam");
-    let device_name = format!("GPU: {} ({:?}) — Rete Neurale MLP 8→32→1", info.name, info.backend);
+    let device_name = format!("GPU: {} ({:?}) — Self-Attention 1-Head (N×8 → N)", info.name, info.backend);
     Some(GpuRuntime { device, queue, bgl, grad_pipeline, adam_pipeline, device_name })
 }
 
@@ -240,10 +406,11 @@ fn gpu_runtime() -> &'static Mutex<Option<GpuRuntime>> {
     RT.get_or_init(|| Mutex::new(init_gpu_runtime()))
 }
 
-/// Compatta le corse valide in array piatti pronti per l'upload su GPU o per il fallback CPU.
+/// Compatta le corse valide e i rispettivi pesi normalizzati (`somma == num_races`) per GPU o CPU.
 fn pack_training_data(
     races_feats: &[Vec<[f32; NN_INPUT_DIM]>],
     winners: &[Option<usize>],
+    race_weights: &[f32],
 ) -> (Vec<f32>, Vec<GpuRaceMeta>) {
     let valid_indices: Vec<usize> = races_feats
         .iter()
@@ -258,39 +425,51 @@ fn pack_training_data(
     let mut flat_feats = Vec::new();
     let mut metas = Vec::with_capacity(valid_indices.len() - start);
     let mut offset = 0u32;
+    let mut w_sum = 0.0_f32;
     for &idx in &valid_indices[start..] {
         let rf = &races_feats[idx];
         let count = rf.len() as u32;
-        metas.push(GpuRaceMeta { offset, count, winner_rel: winners[idx].unwrap() as u32, _pad: 0 });
+        let raw_w = race_weights.get(idx).copied().unwrap_or(1.0);
+        let safe_w = if raw_w.is_finite() && raw_w > 0.0 { raw_w.clamp(0.25, 2.50) } else { 1.0 };
+        w_sum += safe_w;
+        metas.push(GpuRaceMeta { offset, count, winner_rel: winners[idx].unwrap() as u32, weight: safe_w });
         for row in rf {
             flat_feats.extend_from_slice(row);
         }
         offset += count;
     }
+    if !metas.is_empty() && w_sum > 1e-6 {
+        let norm = metas.len() as f32 / w_sum;
+        for m in &mut metas {
+            m.weight *= norm;
+        }
+    }
     (flat_feats, metas)
 }
 
-/// Esegue l'addestramento della rete neurale su GPU (o fallback CPU) senza callback di controllo.
+/// Esegue l'addestramento della rete Self-Attention su GPU (o fallback CPU) senza callback di controllo.
 #[allow(dead_code)]
 pub fn train_neural_network(
     races_feats: &[Vec<[f32; NN_INPUT_DIM]>],
     winners: &[Option<usize>],
+    race_weights: &[f32],
     epochs: u32,
     lr: f32,
 ) -> (NeuralWeights, String) {
-    train_neural_network_controlled(races_feats, winners, epochs, lr, &|_, _| true)
+    train_neural_network_controlled(races_feats, winners, race_weights, epochs, lr, &|_, _| true)
 }
 
 /// Esegue l'addestramento su GPU (o fallback CPU) invocando `on_epoch(step, tot)` per progresso/pausa/stop.
 pub fn train_neural_network_controlled(
     races_feats: &[Vec<[f32; NN_INPUT_DIM]>],
     winners: &[Option<usize>],
+    race_weights: &[f32],
     epochs: u32,
     lr: f32,
     on_epoch: &dyn Fn(u32, u32) -> bool,
 ) -> (NeuralWeights, String) {
     let init = NeuralWeights::init_deterministic();
-    let (flat_feats, metas) = pack_training_data(races_feats, winners);
+    let (flat_feats, metas) = pack_training_data(races_feats, winners, race_weights);
     let num_races = metas.len();
     let clamped_epochs = epochs.clamp(10, 500);
     let safe_lr = lr.clamp(1e-4, 0.2);
@@ -307,7 +486,7 @@ pub fn train_neural_network_controlled(
             );
         }
     }
-    let label = String::from("CPU Fallback — Rete Neurale MLP 8→32→1");
+    let label = String::from("CPU Fallback — Self-Attention 1-Head (N×8 → N)");
     if num_races == 0 {
         return (init, label);
     }
@@ -328,28 +507,28 @@ fn run_on_gpu(
     let num_races = metas.len() as u32;
     let init_params = GpuTrainParams { num_races, step: 1, lr, l2: L2_DECAY };
     let params_buf = rt.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("nn_params"),
+        label: Some("attn_params"),
         contents: bytemuck::bytes_of(&init_params),
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
     });
     let feats_buf = rt.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("nn_feats"),
+        label: Some("attn_feats"),
         contents: bytemuck::cast_slice(flat_feats),
         usage: wgpu::BufferUsages::STORAGE,
     });
     let races_buf = rt.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("nn_races"),
+        label: Some("attn_races"),
         contents: bytemuck::cast_slice(metas),
         usage: wgpu::BufferUsages::STORAGE,
     });
     let theta_buf = rt.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("nn_theta"),
+        label: Some("attn_theta"),
         contents: bytemuck::cast_slice(init_theta),
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
     });
     let grads_bytes = (metas.len() * NN_PARAM_COUNT * std::mem::size_of::<f32>()) as u64;
     let grads_buf = rt.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("nn_grads"),
+        label: Some("attn_grads"),
         size: grads_bytes,
         usage: wgpu::BufferUsages::STORAGE,
         mapped_at_creation: false,
@@ -358,11 +537,11 @@ fn run_on_gpu(
     let mk_adam = |lbl| rt.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some(lbl), contents: bytemuck::cast_slice(&zeros), usage: wgpu::BufferUsages::STORAGE,
     });
-    let m_buf = mk_adam("nn_adam_m");
-    let v_buf = mk_adam("nn_adam_v");
+    let m_buf = mk_adam("attn_adam_m");
+    let v_buf = mk_adam("attn_adam_v");
 
     let bg = rt.device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("nn_bg"),
+        label: Some("attn_bg"),
         layout: &rt.bgl,
         entries: &[
             wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() },
@@ -385,15 +564,15 @@ fn run_on_gpu(
         }
         let p = GpuTrainParams { num_races, step, lr, l2: L2_DECAY };
         rt.queue.write_buffer(&params_buf, 0, bytemuck::bytes_of(&p));
-        let mut enc = rt.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nn_enc") });
+        let mut enc = rt.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("attn_enc") });
         {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("nn_grad"), timestamp_writes: None });
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("attn_grad"), timestamp_writes: None });
             pass.set_pipeline(&rt.grad_pipeline);
             pass.set_bind_group(0, &bg, &[]);
             pass.dispatch_workgroups(race_wg, 1, 1);
         }
         {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("nn_adam"), timestamp_writes: None });
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("attn_adam"), timestamp_writes: None });
             pass.set_pipeline(&rt.adam_pipeline);
             pass.set_bind_group(0, &bg, &[]);
             pass.dispatch_workgroups(param_wg, 1, 1);
@@ -403,10 +582,10 @@ fn run_on_gpu(
 
     let read_size = (NN_PARAM_COUNT * std::mem::size_of::<f32>()) as u64;
     let staging = rt.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("nn_read"), size: read_size,
+        label: Some("attn_read"), size: read_size,
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
     });
-    let mut enc = rt.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nn_copy") });
+    let mut enc = rt.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("attn_copy") });
     enc.copy_buffer_to_buffer(&theta_buf, 0, &staging, 0, read_size);
     rt.queue.submit(Some(enc.finish()));
 
@@ -424,6 +603,149 @@ fn run_on_gpu(
     init_theta.to_vec()
 }
 
+/// Calcola il gradiente analitico della cross-entropy di una singola corsa su CPU.
+fn accumulate_race_grad_cpu(flat_feats: &[f32], meta: &GpuRaceMeta, theta: &[f32], grad: &mut [f32]) {
+    let cnt = meta.count as usize;
+    let off = meta.offset as usize;
+    if cnt == 0 || meta.winner_rel as usize >= cnt {
+        return;
+    }
+    let mut h = vec![[0.0_f32; NN_HIDDEN_DIM]; cnt];
+    let mut q = vec![[0.0_f32; NN_HIDDEN_DIM]; cnt];
+    let mut k = vec![[0.0_f32; NN_HIDDEN_DIM]; cnt];
+    let mut v = vec![[0.0_f32; NN_HIDDEN_DIM]; cnt];
+    for ri in 0..cnt {
+        let fb = (off + ri) * NN_INPUT_DIM;
+        for d in 0..NN_HIDDEN_DIM {
+            let mut z = theta[B_ENC_OFF + d];
+            for c in 0..NN_INPUT_DIM {
+                z += theta[W_ENC_OFF + d * NN_INPUT_DIM + c] * flat_feats[fb + c];
+            }
+            let zc = z.clamp(-16.0, 16.0);
+            h[ri][d] = zc / (1.0 + (-zc).exp());
+        }
+        for o in 0..NN_HIDDEN_DIM {
+            let row = o * NN_HIDDEN_DIM;
+            let (mut sq, mut sk, mut sv) = (0.0_f32, 0.0_f32, 0.0_f32);
+            for d in 0..NN_HIDDEN_DIM {
+                let hd = h[ri][d];
+                sq += theta[W_Q_OFF + row + d] * hd;
+                sk += theta[W_K_OFF + row + d] * hd;
+                sv += theta[W_V_OFF + row + d] * hd;
+            }
+            q[ri][o] = sq;
+            k[ri][o] = sk;
+            v[ri][o] = sv;
+        }
+    }
+
+    let mut logits = vec![0.0_f32; cnt];
+    let mut alphas = vec![vec![0.0_f32; cnt]; cnt];
+    let mut ctxs = vec![[0.0_f32; NN_HIDDEN_DIM]; cnt];
+    let mut max_l = f32::NEG_INFINITY;
+    for i in 0..cnt {
+        let mut max_s = f32::NEG_INFINITY;
+        for j in 0..cnt {
+            let dot: f32 = (0..NN_HIDDEN_DIM).map(|o| q[i][o] * k[j][o]).sum();
+            let s = dot * ATTN_SCALE;
+            alphas[i][j] = s;
+            if s > max_s { max_s = s; }
+        }
+        let mut sum_e = 0.0_f32;
+        for j in 0..cnt {
+            let e = (alphas[i][j] - max_s).exp();
+            alphas[i][j] = e;
+            sum_e += e;
+        }
+        let inv_se = 1.0 / sum_e.max(1e-12);
+        for j in 0..cnt {
+            let a = alphas[i][j] * inv_se;
+            alphas[i][j] = a;
+            for o in 0..NN_HIDDEN_DIM { ctxs[i][o] += a * v[j][o]; }
+        }
+        let fb = (off + i) * NN_INPUT_DIM;
+        let mut acc = theta[B_OUT_OFF];
+        for o in 0..NN_HIDDEN_DIM {
+            acc += theta[W_OUT_H_OFF + o] * h[i][o] + theta[W_OUT_C_OFF + o] * ctxs[i][o];
+        }
+        for c in 0..NN_INPUT_DIM { acc += theta[SKIP_OFF + c] * flat_feats[fb + c]; }
+        logits[i] = acc;
+        if acc > max_l { max_l = acc; }
+    }
+
+    let sum_l: f32 = logits.iter().map(|&l| (l - max_l).exp()).sum();
+    let d_logits: Vec<f32> = (0..cnt)
+        .map(|i| {
+            let base = (logits[i] - max_l).exp() / sum_l.max(1e-12)
+                - if i as u32 == meta.winner_rel { 1.0 } else { 0.0 };
+            base * meta.weight
+        })
+        .collect();
+
+    let mut dq = vec![[0.0_f32; NN_HIDDEN_DIM]; cnt];
+    let mut dk = vec![[0.0_f32; NN_HIDDEN_DIM]; cnt];
+    let mut dv = vec![[0.0_f32; NN_HIDDEN_DIM]; cnt];
+    for i in 0..cnt {
+        let dl = d_logits[i];
+        let fb = (off + i) * NN_INPUT_DIM;
+        grad[B_OUT_OFF] += dl;
+        for c in 0..NN_INPUT_DIM { grad[SKIP_OFF + c] += dl * flat_feats[fb + c]; }
+        let mut d_ctx = [0.0_f32; NN_HIDDEN_DIM];
+        for o in 0..NN_HIDDEN_DIM {
+            grad[W_OUT_H_OFF + o] += dl * h[i][o];
+            grad[W_OUT_C_OFF + o] += dl * ctxs[i][o];
+            d_ctx[o] = dl * theta[W_OUT_C_OFF + o];
+        }
+        let mut d_alpha = vec![0.0_f32; cnt];
+        for j in 0..cnt {
+            let a = alphas[i][j];
+            let mut da = 0.0_f32;
+            for o in 0..NN_HIDDEN_DIM {
+                da += d_ctx[o] * v[j][o];
+                dv[j][o] += a * d_ctx[o];
+            }
+            d_alpha[j] = da;
+        }
+        let dot_a_da: f32 = (0..cnt).map(|j| alphas[i][j] * d_alpha[j]).sum();
+        for j in 0..cnt {
+            let d_s = alphas[i][j] * (d_alpha[j] - dot_a_da) * ATTN_SCALE;
+            for o in 0..NN_HIDDEN_DIM {
+                dq[i][o] += d_s * k[j][o];
+                dk[j][o] += d_s * q[i][o];
+            }
+        }
+    }
+
+    for ri in 0..cnt {
+        for o in 0..NN_HIDDEN_DIM {
+            let row = o * NN_HIDDEN_DIM;
+            for d in 0..NN_HIDDEN_DIM {
+                let hd = h[ri][d];
+                grad[W_Q_OFF + row + d] += dq[ri][o] * hd;
+                grad[W_K_OFF + row + d] += dk[ri][o] * hd;
+                grad[W_V_OFF + row + d] += dv[ri][o] * hd;
+            }
+        }
+        let fb = (off + ri) * NN_INPUT_DIM;
+        for d in 0..NN_HIDDEN_DIM {
+            let mut dh = d_logits[ri] * theta[W_OUT_H_OFF + d];
+            for o in 0..NN_HIDDEN_DIM {
+                let row = o * NN_HIDDEN_DIM;
+                dh += theta[W_Q_OFF + row + d] * dq[ri][o]
+                    + theta[W_K_OFF + row + d] * dk[ri][o]
+                    + theta[W_V_OFF + row + d] * dv[ri][o];
+            }
+            let mut z = theta[B_ENC_OFF + d];
+            for c in 0..NN_INPUT_DIM { z += theta[W_ENC_OFF + d * NN_INPUT_DIM + c] * flat_feats[fb + c]; }
+            let zc = z.clamp(-16.0, 16.0);
+            let sig = 1.0 / (1.0 + (-zc).exp());
+            let dz = dh * (sig * (1.0 + zc * (1.0 - sig)));
+            grad[B_ENC_OFF + d] += dz;
+            for c in 0..NN_INPUT_DIM { grad[W_ENC_OFF + d * NN_INPUT_DIM + c] += dz * flat_feats[fb + c]; }
+        }
+    }
+}
+
 /// Implementazione CPU equivalente per ambienti privi di adattatore GPU.
 fn train_cpu_fallback(
     flat_feats: &[f32],
@@ -433,7 +755,6 @@ fn train_cpu_fallback(
     lr: f32,
     on_epoch: &dyn Fn(u32, u32) -> bool,
 ) -> Vec<f32> {
-    let (b1_off, w2_off, b2_off, skip_off) = (256usize, 288usize, 320usize, 321usize);
     let (mut m, mut v) = (vec![0.0_f32; NN_PARAM_COUNT], vec![0.0_f32; NN_PARAM_COUNT]);
     let inv_n = 1.0 / metas.len().max(1) as f32;
     for step in 1..=epochs {
@@ -444,42 +765,12 @@ fn train_cpu_fallback(
         }
         let mut grad = vec![0.0_f32; NN_PARAM_COUNT];
         for meta in metas {
-            let cnt = meta.count as usize;
-            let mut logits = vec![0.0_f32; cnt];
-            let mut max_l = f32::NEG_INFINITY;
-            for k in 0..cnt {
-                let fb = (meta.offset as usize + k) * NN_INPUT_DIM;
-                let mut acc = theta[b2_off];
-                for j in 0..NN_HIDDEN_DIM {
-                    let mut z = theta[b1_off + j];
-                    for i in 0..NN_INPUT_DIM { z += theta[j * NN_INPUT_DIM + i] * flat_feats[fb + i]; }
-                    let zc = z.clamp(-16.0, 16.0);
-                    acc += theta[w2_off + j] * (zc / (1.0 + (-zc).exp()));
-                }
-                for i in 0..NN_INPUT_DIM { acc += theta[skip_off + i] * flat_feats[fb + i]; }
-                logits[k] = acc; max_l = max_l.max(acc);
-            }
-            let sum_e: f32 = logits.iter().map(|&l| (l - max_l).exp()).sum();
-            for k in 0..cnt {
-                let dl = (logits[k] - max_l).exp() / sum_e.max(1e-12) - if k as u32 == meta.winner_rel { 1.0 } else { 0.0 };
-                let fb = (meta.offset as usize + k) * NN_INPUT_DIM;
-                grad[b2_off] += dl;
-                for i in 0..NN_INPUT_DIM { grad[skip_off + i] += dl * flat_feats[fb + i]; }
-                for j in 0..NN_HIDDEN_DIM {
-                    let mut z = theta[b1_off + j];
-                    for i in 0..NN_INPUT_DIM { z += theta[j * NN_INPUT_DIM + i] * flat_feats[fb + i]; }
-                    let zc = z.clamp(-16.0, 16.0);
-                    let sig = 1.0 / (1.0 + (-zc).exp());
-                    grad[w2_off + j] += dl * (zc * sig);
-                    let dz = dl * theta[w2_off + j] * (sig * (1.0 + zc * (1.0 - sig)));
-                    grad[b1_off + j] += dz;
-                    for i in 0..NN_INPUT_DIM { grad[j * NN_INPUT_DIM + i] += dz * flat_feats[fb + i]; }
-                }
-            }
+            accumulate_race_grad_cpu(flat_feats, meta, &theta, &mut grad);
         }
         let t = step as f32;
         for p in 0..NN_PARAM_COUNT {
-            let is_bias = (p >= b1_off && p < w2_off) || p == b2_off;
+            if p == B_OUT_OFF || p == SKIP_OFF + 3 { continue; }
+            let is_bias = (p >= B_ENC_OFF && p < W_Q_OFF) || p == B_OUT_OFF;
             let mut g = grad[p] * inv_n;
             if !is_bias { g += L2_DECAY * theta[p]; }
             g = g.clamp(-5.0, 5.0);
@@ -495,16 +786,16 @@ fn train_cpu_fallback(
 mod tests {
     use super::*;
 
-    /// Verifica che l'addestramento neurale riduca la cross-entropy loss e riporti il dispositivo usato.
+    /// Verifica che l'addestramento Self-Attention riduca la cross-entropy loss e riporti il dispositivo usato.
     #[test]
     fn test_nn_training_reduces_loss() {
         let mut races = Vec::new();
         let mut winners = Vec::new();
         for _ in 0..24 {
             races.push(vec![
-                [-0.8_f32, -0.5, -0.2, 0.0, -0.3, 0.0, 1.4, 0.0],
-                [1.4_f32, 1.1, 0.6, 0.4, 0.8, 0.0, 1.4, 0.0],
-                [0.1_f32, -0.1, 0.0, -0.1, -0.1, 0.0, 1.4, 0.0],
+                [-0.8_f32, -0.5, -0.2, 0.0, -0.7, -0.6, -0.4, -0.2],
+                [1.4_f32, 0.8, 0.6, 0.5, 1.1, 0.9, 0.7, 0.5],
+                [0.1_f32, -0.1, 0.0, 0.5, 0.0, -0.1, 0.1, 0.0],
             ]);
             winners.push(Some(1));
         }
@@ -516,10 +807,95 @@ mod tests {
             -((ls[1] - mx) - se.ln())
         };
         let l0 = ce(&init);
-        let (trained, dev) = train_neural_network(&races, &winners, 80, 0.03);
+        let weights = vec![1.0_f32; races.len()];
+        let (trained, dev) = train_neural_network(&races, &winners, &weights, 80, 0.03);
         let l1 = ce(&trained);
         assert!(l1 < l0, "loss must decrease: l0={l0}, l1={l1}, dev={dev}");
-        assert!(dev.contains("Rete Neurale"));
+        assert!(dev.contains("Self-Attention"));
         println!("Dispositivo training test: {dev} | loss {l0:.4} -> {l1:.4}");
+    }
+
+    /// Verifica che i gradienti analitici pesati di tutti i 289 parametri corrispondano alle differenze finite centrali.
+    #[test]
+    fn test_attention_gradients_match_finite_diff() {
+        let r0 = vec![
+            [-0.9_f32, -0.4, 0.3, 0.5, -0.8, -0.5, -0.3, 0.1],
+            [1.1_f32, 0.5, -0.2, 0.5, 0.9, 0.7, 0.6, 0.4],
+            [0.2_f32, -0.1, 0.4, 0.5, 0.1, 0.0, -0.2, -0.1],
+            [-0.4_f32, 0.0, -0.5, 0.5, -0.2, -0.2, -0.1, -0.4],
+        ];
+        let r1 = vec![
+            [0.6_f32, 0.2, 0.1, 0.0, 0.4, 0.3, 0.2, 0.1],
+            [-0.5_f32, -0.3, -0.2, 0.0, -0.7, -0.5, -0.4, -0.2],
+            [1.0_f32, 0.4, 0.3, 0.0, 0.9, 0.6, 0.5, 0.3],
+        ];
+        let races = [r0, r1];
+        let wins = [Some(1), Some(2)];
+        let r_weights = [1.6_f32, 0.4_f32];
+        let (flat, metas) = pack_training_data(&races, &wins, &r_weights);
+        let theta = NeuralWeights::init_deterministic().weights;
+        let mut grad = vec![0.0_f32; NN_PARAM_COUNT];
+        for meta in &metas {
+            accumulate_race_grad_cpu(&flat, meta, &theta, &mut grad);
+        }
+
+        let eps = 1e-3_f32;
+        let ce_for = |w: &[f32]| -> f64 {
+            let nw = NeuralWeights { input_dim: NN_INPUT_DIM, hidden_dim: NN_HIDDEN_DIM, weights: w.to_vec() };
+            let mut loss = 0.0_f64;
+            for (idx, meta) in metas.iter().enumerate() {
+                let ls = nw.forward_logits(&races[idx]);
+                let mx = ls.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                let se: f64 = ls.iter().map(|&x| (x - mx).exp()).sum();
+                let wi = meta.winner_rel as usize;
+                loss += (meta.weight as f64) * -((ls[wi] - mx) - se.ln());
+            }
+            loss
+        };
+        let mut max_err = 0.0_f64;
+        for p in 0..NN_PARAM_COUNT {
+            let mut wp = theta.clone(); wp[p] += eps;
+            let mut wm = theta.clone(); wm[p] -= eps;
+            let fd = (ce_for(&wp) - ce_for(&wm)) / (2.0 * eps as f64);
+            let err = (grad[p] as f64 - fd).abs();
+            if err > max_err { max_err = err; }
+        }
+        assert!(max_err < 3e-3, "max gradient error too large: {max_err}");
+    }
+
+    /// Verifica che il compute shader WGSL su GPU produca pesi identici al fallback CPU anche con pesi disomogenei per corsa.
+    #[test]
+    fn test_attention_gpu_matches_cpu() {
+        let races = vec![
+            vec![
+                [-0.8_f32, -0.5, -0.2, 0.5, -0.6, -0.4, -0.3, -0.1],
+                [1.2_f32, 0.7, 0.4, 0.5, 1.0, 0.8, 0.6, 0.4],
+                [0.0_f32, -0.2, -0.2, 0.5, -0.4, -0.4, -0.3, -0.3],
+            ],
+            vec![
+                [0.6_f32, 0.2, 0.1, 0.0, 0.4, 0.3, 0.2, 0.1],
+                [-0.5_f32, -0.3, -0.2, 0.0, -0.7, -0.5, -0.4, -0.2],
+                [1.0_f32, 0.4, 0.3, 0.0, 0.9, 0.6, 0.5, 0.3],
+            ],
+        ];
+        let winners = vec![Some(1), Some(2)];
+        let r_weights = [1.6_f32, 0.4_f32];
+        let (flat, metas) = pack_training_data(&races, &winners, &r_weights);
+        let init = NeuralWeights::init_deterministic().weights;
+        let cpu1 = train_cpu_fallback(&flat, &metas, init.clone(), 10, 0.02, &|_, _| true);
+        let (gpu1, dev) = train_neural_network(&races, &winners, &r_weights, 10, 0.02);
+        let (p1, d1) = cpu1.iter().zip(gpu1.weights.iter()).enumerate()
+            .map(|(i, (a, b))| (i, (a - b).abs()))
+            .max_by(|x, y| x.1.partial_cmp(&y.1).unwrap())
+            .unwrap();
+        assert!(d1 < 1e-4, "Step-10 GPU/CPU mismatch on {dev}: p={p1} cpu={} gpu={} diff={d1}", cpu1[p1], gpu1.weights[p1]);
+
+        let cpu = train_cpu_fallback(&flat, &metas, init, 20, 0.02, &|_, _| true);
+        let (gpu, _) = train_neural_network(&races, &winners, &r_weights, 20, 0.02);
+        let (p20, max_diff) = cpu.iter().zip(gpu.weights.iter()).enumerate()
+            .map(|(i, (a, b))| (i, (a - b).abs()))
+            .max_by(|x, y| x.1.partial_cmp(&y.1).unwrap())
+            .unwrap();
+        assert!(max_diff < 1e-3, "Step-20 GPU/CPU mismatch on {dev}: p={p20} cpu={} gpu={} diff={max_diff}", cpu[p20], gpu.weights[p20]);
     }
 }
