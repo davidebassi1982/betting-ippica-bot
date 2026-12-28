@@ -3,8 +3,8 @@
 use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, TableBuilder};
 use ippica_contracts::{
-    known_countries, Discipline, GuiCommand, NewRealBet, RealBetPerformanceSummary, RealBetStatus,
-    WfoResult,
+    known_countries, BetMarketKind, Discipline, GuiCommand, NewRealBet, RealBetPerformanceSummary,
+    RealBetStatus, WfoResult,
 };
 
 /// Stato del modulo di inserimento manuale rapido nella scheda `Puntate Reali`.
@@ -20,6 +20,7 @@ pub struct ManualBetDraft {
     pub odds_played: f64,
     pub stake_eur: f64,
     pub notes: String,
+    pub bet_market: BetMarketKind,
 }
 
 impl ManualBetDraft {
@@ -37,6 +38,7 @@ impl ManualBetDraft {
             odds_played: 3.0,
             stake_eur: 10.0,
             notes: String::new(),
+            bet_market: BetMarketKind::Win,
         }
     }
 }
@@ -184,6 +186,14 @@ pub fn render_real_bets_tab(
                     });
                 ui.label("C#:");
                 ui.add(egui::DragValue::new(&mut draft.race_number).range(1..=30));
+                ui.label("Mercato:");
+                egui::ComboBox::from_id_salt("manual_bet_market")
+                    .selected_text(draft.bet_market.label())
+                    .width(86.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut draft.bet_market, BetMarketKind::Win, "Vincente");
+                        ui.selectable_value(&mut draft.bet_market, BetMarketKind::Place, "Piazzato");
+                    });
             });
             ui.horizontal_wrapped(|ui| {
                 ui.label("Cavallo:");
@@ -216,6 +226,7 @@ pub fn render_real_bets_tab(
                             odds_played: draft.odds_played,
                             stake_eur: draft.stake_eur,
                             notes: draft.notes.trim().to_string(),
+                            bet_market: draft.bet_market,
                         }],
                     });
                     draft.horse_name.clear();
@@ -244,6 +255,7 @@ pub fn render_real_bets_tab(
         .column(Column::exact(96.0))
         .column(Column::exact(125.0))
         .column(Column::exact(36.0))
+        .column(Column::exact(48.0))
         .column(Column::remainder().at_least(145.0))
         .column(Column::exact(52.0))
         .column(Column::exact(62.0))
@@ -253,7 +265,7 @@ pub fn render_real_bets_tab(
         .column(Column::exact(72.0))
         .column(Column::exact(118.0))
         .header(22.0, |mut h| {
-            for title in ["Data", "Paese", "Ippodromo", "C#", "Cavallo", "Quota", "Stake €", "EV €", "Esito", "Vincita €", "P&L €", "Azioni"] {
+            for title in ["Data", "Paese", "Ippodromo", "C#", "Merc.", "Cavallo", "Quota", "Stake €", "EV €", "Esito", "Vincita €", "P&L €", "Azioni"] {
                 h.col(|ui| { ui.strong(title); });
             }
         })
@@ -264,6 +276,10 @@ pub fn render_real_bets_tab(
                     row.col(|ui| { ui.label(&r.country); });
                     row.col(|ui| { ui.label(&r.track_name); });
                     row.col(|ui| { ui.label(format!("C{}", r.race_number)); });
+                    row.col(|ui| {
+                        let m_lbl = if r.bet_market == BetMarketKind::Place { "Piaz." } else { "Vinc." };
+                        ui.label(m_lbl);
+                    });
                     row.col(|ui| { ui.label(&r.horse_name); });
                     row.col(|ui| { ui.label(format!("{:.2}", r.odds_played)); });
                     row.col(|ui| { ui.label(format!("{:.2}", r.stake_eur)); });

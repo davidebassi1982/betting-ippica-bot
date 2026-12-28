@@ -128,7 +128,7 @@ pub unsafe extern "C" fn ippica_quant_run_wfo_controlled(
             &req.races,
             &pit_features,
             &req.config,
-            &gpu_nn::train_neural_network_warm,
+            &gpu_nn::train_neural_network_ex,
             &hooks,
         )?;
         let (equity_curve, prof_metrics) = metrics::compute_equity_and_metrics(
@@ -219,6 +219,7 @@ pub unsafe extern "C" fn ippica_quant_run_wfo_controlled(
             today_prediction_start: outcome.today_prediction_start,
             today_prediction_end: outcome.today_prediction_end,
             compute_device: outcome.compute_device,
+            calibration_bins: outcome.calibration_bins,
         })
     })();
     pack_ffi_result(res)

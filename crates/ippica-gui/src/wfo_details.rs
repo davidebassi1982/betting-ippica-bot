@@ -17,12 +17,17 @@ struct FoldWeightSnapshot {
     softmax_temp: f64,
     market_weight: f64,
     min_edge_pct: f64,
+    max_edge_pct: f64,
     min_prob: f64,
+    max_prob: f64,
     min_odds: f64,
     max_odds: f64,
     max_race_aggio_pct: f64,
     max_bets_per_race: u32,
     has_neural: bool,
+    skill_passed: bool,
+    cal_ll_gain: f64,
+    edge_odds_slope: f64,
     skip_weights: Vec<f32>,
     linear_weights: [f64; 4],
 }
@@ -38,13 +43,15 @@ fn shape_color(score: f64) -> Color32 {
     }
 }
 
-/// Restituisce il colore distintivo per il modello usato (`Ippodromo`, `Somma`, `Non addestrato`).
+/// Restituisce il colore distintivo per il modello usato (`SA16`/`Lin16`, `Somma`, `Astensione`/`Blacklist`, `Non addestrato`).
 fn model_badge_color(label: &str, has_ded: bool) -> Color32 {
-    if label.contains("Non addestrato") {
+    if label.contains("Astensione") || label.contains("Blacklist") {
+        Color32::from_rgb(245, 175, 85)
+    } else if label.contains("Non addestrato") {
         Color32::GRAY
     } else if label.contains("Somma") {
         Color32::from_rgb(90, 195, 255)
-    } else if label.contains("Ippodromo") || label.contains("Ipp.") {
+    } else if label.contains("Ippodromo") || label.contains("Ipp.") || label.contains("SA16") || label.contains("Lin16") {
         Color32::LIGHT_GREEN
     } else if has_ded {
         Color32::from_rgb(90, 195, 255)
@@ -166,12 +173,17 @@ fn resolve_fold_model_weights(f: &WfoFoldSummary, selected_filter: Option<&str>)
                     softmax_temp: s.softmax_temp,
                     market_weight: s.market_weight,
                     min_edge_pct: s.min_edge_pct,
+                    max_edge_pct: s.max_edge_pct,
                     min_prob: s.min_prob,
+                    max_prob: s.max_prob,
                     min_odds: s.min_odds,
                     max_odds: s.max_odds,
                     max_race_aggio_pct: s.max_race_aggio_pct,
                     max_bets_per_race: s.max_bets_per_race,
                     has_neural: s.has_neural || s.neural_weights.is_some(),
+                    skill_passed: s.skill_passed,
+                    cal_ll_gain: s.cal_ll_gain,
+                    edge_odds_slope: s.edge_odds_slope,
                     skip_weights: skip,
                     linear_weights: lin,
                 };
@@ -183,12 +195,17 @@ fn resolve_fold_model_weights(f: &WfoFoldSummary, selected_filter: Option<&str>)
                 softmax_temp: 0.0,
                 market_weight: 0.0,
                 min_edge_pct: 0.0,
+                max_edge_pct: 100.0,
                 min_prob: 0.0,
+                max_prob: 1.0,
                 min_odds: 0.0,
                 max_odds: 0.0,
                 max_race_aggio_pct: 0.0,
                 max_bets_per_race: f.params.max_bets_per_race,
                 has_neural: false,
+                skill_passed: false,
+                cal_ll_gain: 0.0,
+                edge_odds_slope: 0.0,
                 skip_weights: Vec::new(),
                 linear_weights: [0.0; 4],
             };
@@ -212,12 +229,17 @@ fn resolve_fold_model_weights(f: &WfoFoldSummary, selected_filter: Option<&str>)
                 softmax_temp: 0.0,
                 market_weight: 0.0,
                 min_edge_pct: 0.0,
+                max_edge_pct: 100.0,
                 min_prob: 0.0,
+                max_prob: 1.0,
                 min_odds: 0.0,
                 max_odds: 0.0,
                 max_race_aggio_pct: 0.0,
                 max_bets_per_race: f.params.max_bets_per_race,
                 has_neural: f.params.has_compatible_neural(),
+                skill_passed: trained_cnt > 0,
+                cal_ll_gain: 0.0,
+                edge_odds_slope: 0.0,
                 skip_weights: Vec::new(),
                 linear_weights: [0.0; 4],
             };
@@ -225,58 +247,70 @@ fn resolve_fold_model_weights(f: &WfoFoldSummary, selected_filter: Option<&str>)
     }
 
     let n_trk = f.params.track_models.len();
+    let n_act = f.params.track_models.values().filter(|t| t.skill_passed).count();
     FoldWeightSnapshot {
         model_label: if f.params.has_compatible_neural() {
-            format!("SA12 ({n_trk} ipp.)")
+            format!("SA16 ({n_act}/{n_trk})")
         } else {
-            format!("Lin. ({n_trk} ipp.)")
+            format!("Lin. ({n_act}/{n_trk})")
         },
         fit_races: f.train_races,
         weight_hash: 0,
         softmax_temp: 0.0,
         market_weight: 0.0,
         min_edge_pct: 0.0,
+        max_edge_pct: 100.0,
         min_prob: 0.0,
+        max_prob: 1.0,
         min_odds: 0.0,
         max_odds: 0.0,
         max_race_aggio_pct: 0.0,
         max_bets_per_race: f.params.max_bets_per_race,
         has_neural: f.params.has_compatible_neural(),
+        skill_passed: n_act > 0,
+        cal_ll_gain: 0.0,
+        edge_odds_slope: 0.0,
         skip_weights: Vec::new(),
         linear_weights: [0.0; 4],
     }
 }
 
-/// Formatta un riepilogo testuale dei 12 pesi skip o dei 4 pesi lineari per il tooltip hover del fold.
+/// Formatta un riepilogo testuale dei 16 pesi skip o dei 4 pesi lineari per il tooltip hover del fold.
 fn format_weights_tooltip(snap: &FoldWeightSnapshot) -> String {
     if snap.model_label == "Non addestrato" {
         return "Ippodromo non addestrato in questo batch (nessuna puntata di fallback).".to_string();
     }
-    if snap.model_label.starts_with("Somma ") || snap.model_label.contains(" ipp.)") {
+    if snap.model_label.starts_with("Somma ") || snap.model_label.contains('/') {
         return format!(
-            "{} | Fit totale: {} gare\nAggregazione algebrica degli ippodromi addestrati nel batch — seleziona un singolo ippodromo a sinistra per vedere i suoi 12 pesi specifici.",
+            "{} | Fit totale: {} gare\nAggregazione algebrica degli ippodromi attivi nel batch — seleziona un singolo ippodromo a sinistra per vedere i suoi 16 pesi specifici.",
             snap.model_label, snap.fit_races
         );
     }
+    let gate_s = if snap.skill_passed { "OK" } else { "BLOCCATO" };
     let mut lines = vec![format!(
-        "{} | Fit: {} gare | Hash: #{:08x}\nT={:.2} M={:.2} Edge≥{:.0}% P≥{:.0}% Q {:.1}–{:.1} Agg≤{:.0}% Max {}",
+        "{} [{gate_s} | ΔLL {:+.4}] | Fit: {} gare | Hash: #{:08x}\nT={:.2} M={:.2} Edge {:.0}–{:.0}%+{:.1}·lnQ P {:.0}–{:.0}% Q {:.1}–{:.1} Agg≤{:.0}% Max {}",
         snap.model_label,
+        snap.cal_ll_gain,
         snap.fit_races,
         snap.weight_hash as u32,
         snap.softmax_temp,
         snap.market_weight,
         snap.min_edge_pct,
+        snap.max_edge_pct,
+        snap.edge_odds_slope,
         snap.min_prob * 100.0,
+        snap.max_prob * 100.0,
         snap.min_odds,
         snap.max_odds,
         snap.max_race_aggio_pct,
         snap.max_bets_per_race
     )];
     if snap.skip_weights.len() == NN_FEATURE_NAMES.len() {
-        let row1: Vec<String> = (0..6)
+        let half = NN_FEATURE_NAMES.len() / 2;
+        let row1: Vec<String> = (0..half)
             .map(|i| format!("{}:{:+.3}", NN_FEATURE_NAMES[i], snap.skip_weights[i]))
             .collect();
-        let row2: Vec<String> = (6..12)
+        let row2: Vec<String> = (half..NN_FEATURE_NAMES.len())
             .map(|i| format!("{}:{:+.3}", NN_FEATURE_NAMES[i], snap.skip_weights[i]))
             .collect();
         lines.push(row1.join("  "));
@@ -659,7 +693,7 @@ fn render_fold_weights_card(ui: &mut egui::Ui, fold_index: usize, filter_lbl: &s
         });
         return;
     }
-    if snap.model_label.starts_with("Somma ") || snap.model_label.contains(" ipp.)") {
+    if snap.model_label.starts_with("Somma ") || snap.model_label.contains(" ipp.)") || (snap.weight_hash == 0 && snap.skip_weights.is_empty() && snap.model_label.contains('/')) {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.label(
                 RichText::new(format!(
@@ -671,7 +705,7 @@ fn render_fold_weights_card(ui: &mut egui::Ui, fold_index: usize, filter_lbl: &s
             );
             ui.label(
                 RichText::new(format!(
-                    "Aggregazione algebrica di {} — seleziona un singolo ippodromo a sinistra per vedere i suoi 12 pesi specifici.",
+                    "Aggregazione algebrica di {} — seleziona un singolo ippodromo a sinistra per vedere i suoi 16 pesi specifici e l'esito del Skill Gate.",
                     snap.model_label
                 ))
                 .size(11.0)
@@ -683,34 +717,44 @@ fn render_fold_weights_card(ui: &mut egui::Ui, fold_index: usize, filter_lbl: &s
     }
     egui::Frame::group(ui.style()).show(ui, |ui| {
         let hash_txt = if snap.weight_hash != 0 { format!("#{:08x}", snap.weight_hash as u32) } else { "-".into() };
+        let gate_txt = if snap.skill_passed { "Skill OK" } else { "BLOCCATO" };
         ui.label(
             RichText::new(format!(
-                "Pesi specifici — Batch #{} | {} | {} | Hash: {hash_txt} | Fit: {} gare",
-                fold_index + 1, filter_lbl, snap.model_label, snap.fit_races
+                "Pesi specifici — Batch #{} | {} | {} [{gate_txt} | ΔLL {:+.4}] | Hash: {hash_txt} | Fit: {} gare",
+                fold_index + 1, filter_lbl, snap.model_label, snap.cal_ll_gain, snap.fit_races
             ))
             .strong()
             .color(model_badge_color(&snap.model_label, snap.has_neural)),
         );
         ui.label(
             RichText::new(format!(
-                "T={:.2} | Mercato={:.2} | Edge≥{:+.1}% | P≥{:.0}% | Quote {:.1}–{:.1} | Aggio≤{:.0}% | Max {}/corsa",
-                snap.softmax_temp, snap.market_weight, snap.min_edge_pct,
-                snap.min_prob * 100.0, snap.min_odds, snap.max_odds,
+                "T={:.2} | Mercato={:.2} | Edge {:+.1}–{:.0}%+{:.1}·lnQ | P {:.0}–{:.0}% | Quote {:.1}–{:.1} | Aggio≤{:.0}% | Max {}/corsa",
+                snap.softmax_temp, snap.market_weight, snap.min_edge_pct, snap.max_edge_pct, snap.edge_odds_slope,
+                snap.min_prob * 100.0, snap.max_prob * 100.0, snap.min_odds, snap.max_odds,
                 snap.max_race_aggio_pct, snap.max_bets_per_race.max(1)
             ))
             .size(11.0)
             .color(Color32::LIGHT_GRAY),
         );
         if snap.skip_weights.len() == NN_FEATURE_NAMES.len() {
+            let half = NN_FEATURE_NAMES.len() / 2;
             egui::Grid::new(("fold_skip_weights_grid", fold_index))
                 .striped(true)
                 .spacing([10.0, 1.0])
                 .show(ui, |ui| {
-                    for name in &NN_FEATURE_NAMES {
+                    for name in &NN_FEATURE_NAMES[..half] {
                         ui.label(RichText::new(*name).size(10.5).color(Color32::GRAY).strong());
                     }
                     ui.end_row();
-                    for &v in &snap.skip_weights {
+                    for &v in &snap.skip_weights[..half] {
+                        ui.label(RichText::new(format!("{v:+.3}")).monospace().size(10.5).color(weight_val_color(v)));
+                    }
+                    ui.end_row();
+                    for name in &NN_FEATURE_NAMES[half..] {
+                        ui.label(RichText::new(*name).size(10.5).color(Color32::GRAY).strong());
+                    }
+                    ui.end_row();
+                    for &v in &snap.skip_weights[half..] {
                         ui.label(RichText::new(format!("{v:+.3}")).monospace().size(10.5).color(weight_val_color(v)));
                     }
                     ui.end_row();

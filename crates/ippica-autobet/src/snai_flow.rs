@@ -106,9 +106,11 @@ struct JsSelectionPayload<'a> {
     race_number: u32,
     saddle_number: Option<u32>,
     horse_name: &'a str,
+    bet_market: &'a str,
+    place_slots: u32,
 }
 
-/// Genera lo script asincrono JS che seleziona i cavalli `Vincente` nell'iframe Angular e imposta lo stake nel `Biglietto`.
+/// Genera lo script asincrono JS che seleziona i cavalli `Vincente` o `Piazzato` nell'iframe Angular e imposta lo stake nel `Biglietto`.
 /// Non interagisce mai con login (`Accedi`) né con il pulsante di invio (`Scommetti`).
 pub fn build_snai_injection_js(req: &AutobetRequest) -> String {
     let items: Vec<JsSelectionPayload<'_>> = req
@@ -120,6 +122,8 @@ pub fn build_snai_injection_js(req: &AutobetRequest) -> String {
             race_number: s.race_number,
             saddle_number: s.saddle_number,
             horse_name: &s.horse_name,
+            bet_market: s.bet_market.as_str(),
+            place_slots: s.place_slots,
         })
         .collect();
     let payload_json = serde_json::to_string(&items).unwrap_or_else(|_| "[]".into());
@@ -267,18 +271,35 @@ pub fn build_snai_injection_js(req: &AutobetRequest) -> String {
       continue;
     }}
 
-    const winBtn = runnerEl.querySelector('app-bet-odds-button > button[type="button"]');
-    if (!winBtn || winBtn.disabled) {{
-      results.push({{ track_name: sel.track_name, race_number: sel.race_number, horse_name: sel.horse_name, inserted: false, detail: 'Quota Vincente non cliccabile / sospesa' }});
+    const oddsBtns = Array.from(runnerEl.querySelectorAll('app-bet-odds-button > button[type="button"]'));
+    let targetBtn = null;
+    let marketLabel = 'Vincente';
+    if (sel.bet_market === 'place') {{
+      if ((sel.place_slots || 0) >= 3 && oddsBtns[2] && !oddsBtns[2].disabled) {{
+        targetBtn = oddsBtns[2];
+        marketLabel = 'Piazzato nei 3';
+      }} else if (oddsBtns[1] && !oddsBtns[1].disabled) {{
+        targetBtn = oddsBtns[1];
+        marketLabel = 'Piazzato nei 2';
+      }} else {{
+        targetBtn = oddsBtns[2] || oddsBtns[1] || null;
+        marketLabel = (sel.place_slots || 0) >= 3 ? 'Piazzato nei 3' : 'Piazzato nei 2';
+      }}
+    }} else {{
+      targetBtn = oddsBtns[0] || null;
+      marketLabel = 'Vincente';
+    }}
+    if (!targetBtn || targetBtn.disabled) {{
+      results.push({{ track_name: sel.track_name, race_number: sel.race_number, horse_name: sel.horse_name, inserted: false, detail: `Quota ${{marketLabel}} non cliccabile / sospesa` }});
       continue;
     }}
-    const alreadySel = winBtn.getAttribute('aria-pressed') === 'true'
-      || /selected|active|bg-primary/.test(winBtn.className || '');
+    const alreadySel = targetBtn.getAttribute('aria-pressed') === 'true'
+      || /selected|active|bg-primary/.test(targetBtn.className || '');
     if (!alreadySel) {{
-      winBtn.click();
+      targetBtn.click();
     }}
     inserted += 1;
-    results.push({{ track_name: sel.track_name, race_number: sel.race_number, horse_name: sel.horse_name, inserted: true, detail: alreadySel ? 'Già presente in schedina (Vincente)' : 'Inserito in schedina (Vincente)' }});
+    results.push({{ track_name: sel.track_name, race_number: sel.race_number, horse_name: sel.horse_name, inserted: true, detail: alreadySel ? `Già presente in schedina (${{marketLabel}})` : `Inserito in schedina (${{marketLabel}})` }});
     await sleep(320);
   }}
 
@@ -382,7 +403,7 @@ pub fn build_snai_injection_js(req: &AutobetRequest) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ippica_contracts::{AutobetSelection, Discipline};
+    use ippica_contracts::{AutobetSelection, BetMarketKind, Discipline};
 
     /// Verifica che lo script JS contenga i selettori SNAI verificati e non clicchi mai login o invio scommessa.
     #[test]
@@ -395,6 +416,8 @@ mod tests {
                 saddle_number: Some(5),
                 horse_name: "Varenne Test".into(),
                 expected_odds: Some(4.5),
+                bet_market: BetMarketKind::Win,
+                place_slots: 1,
             }],
             stake_eur: 10.0,
         };
@@ -410,5 +433,29 @@ mod tests {
         assert!(js.contains("const targetStake = 10;"));
         assert!(!js.to_ascii_lowercase().contains("scommetti"));
         assert!(!js.to_ascii_lowercase().contains("accedi.click"));
+    }
+
+    /// Verifica la serializzazione e selezione corretta delle quote Piazzato nei 2 / nei 3 senza toccare `Scommetti`.
+    #[test]
+    fn test_snai_injection_js_place_market() {
+        let req = AutobetRequest {
+            selections: vec![AutobetSelection {
+                track_name: "Milano".into(),
+                discipline: Discipline::Trotto,
+                race_number: 5,
+                saddle_number: Some(4),
+                horse_name: "Place Runner".into(),
+                expected_odds: Some(1.8),
+                bet_market: BetMarketKind::Place,
+                place_slots: 3,
+            }],
+            stake_eur: 10.0,
+        };
+        let js = build_snai_injection_js(&req);
+        assert!(js.contains("\"bet_market\":\"place\""));
+        assert!(js.contains("\"place_slots\":3"));
+        assert!(js.contains("Piazzato nei 3"));
+        assert!(js.contains("Piazzato nei 2"));
+        assert!(!js.to_ascii_lowercase().contains("scommetti"));
     }
 }

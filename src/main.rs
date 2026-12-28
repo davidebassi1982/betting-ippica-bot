@@ -264,8 +264,17 @@ fn main() -> Result<()> {
                 model_kind: if a.linear { WfoModelKind::LinearGrid } else { WfoModelKind::NeuralGpu },
                 nn_epochs: a.nn_epochs,
                 nn_learning_rate: 0.015,
-                max_market_weight: a.max_market_weight.clamp(0.0, 0.95),
+                max_market_weight: a.max_market_weight.clamp(0.0, 0.98),
                 max_bets_per_race: a.max_bets_per_race.clamp(1, 10),
+                bet_market: a.market.to_market(),
+                staking_mode: a.staking.to_staking(),
+                kelly_fraction: a.kelly_fraction.clamp(0.05, 0.50),
+                edge_odds_slope: a.edge_odds_slope.clamp(0.0, 30.0),
+                enable_skill_gate: !a.no_skill_gate,
+                enable_causal_blacklist: a.causal_blacklist,
+                min_fit_races: a.min_fit_races.clamp(3, 200),
+                max_prob_pct: a.max_prob_pct.clamp(15.0, 100.0),
+                max_edge_pct: a.max_edge_pct.clamp(10.0, 500.0),
             };
             let pause = std::sync::atomic::AtomicBool::new(false);
             let stop = std::sync::atomic::AtomicBool::new(false);

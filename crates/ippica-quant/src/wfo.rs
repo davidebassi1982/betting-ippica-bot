@@ -6,20 +6,30 @@ use anyhow::{bail, Result};
 use chrono::{Duration, NaiveDate};
 use ippica_contracts::{
     apply_market_residual, blend_residual_market_probs, compute_equity_shape_metrics,
-    compute_wfo_windows, country_from_track_code, de_vig_odds, neural_weights_fingerprint,
-    parse_iso_date, segment_key, softmax, track_segment_key, Discipline, HistoricalRaceRecord,
-    ModelParams, NeuralWeights, SegmentModelParams, WfoConfig, WfoFoldBetDetail, WfoFoldSummary,
-    WfoModelKind, WfoSegmentSummary, NN_INPUT_DIM,
+    compute_wfo_windows, country_from_track_code, de_vig_odds, estimate_place_odds,
+    harville_place_probabilities, neural_weights_fingerprint, parse_iso_date,
+    place_slots_for_field, segment_key, softmax, track_segment_key, BetMarketKind, CalibrationBin,
+    Discipline, HistoricalRaceRecord, ModelParams, NeuralWeights, SegmentModelParams, StakingMode,
+    WfoConfig, WfoFoldBetDetail, WfoFoldSummary, WfoModelKind, WfoSegmentSummary, NN_INPUT_DIM,
 };
 use std::collections::{BTreeMap, HashMap};
 
-/// Callback per addestrare la rete neurale residua con `base_logits`, pesi `t-2`, warm-start opzionale, progresso, pausa e stop.
+/// Dati di validazione disgiunta passati al trainer per Early Stopping.
+pub type WfoValData<'a> = (
+    &'a [Vec<[f32; NN_INPUT_DIM]>],
+    &'a [Option<usize>],
+    &'a [Vec<f32>],
+);
+
+/// Callback per addestrare la rete neurale residua con `base_logits`, pesi `t-2`, `val_data`, `linear_only`, pausa e stop.
 pub type NnTrainerFn<'a> = &'a dyn Fn(
     &[Vec<[f32; NN_INPUT_DIM]>],
     &[Option<usize>],
     &[Vec<f32>],
     &[f32],
+    Option<WfoValData<'_>>,
     Option<&NeuralWeights>,
+    bool,
     u32,
     f32,
     &dyn Fn(u32, u32) -> bool,
@@ -40,7 +50,7 @@ pub struct WfoSegmentRawOutcome {
     pub train_races: usize,
     pub test_races: usize,
     pub daily_ledger: Vec<(String, usize, f64, f64, usize, usize)>,
-    pub bet_outcomes: Vec<(f64, f64, bool, f64)>,
+    pub bet_outcomes: Vec<(f64, f64, bool, f64, f64)>,
     pub oos_brier_sum: f64,
     pub oos_log_loss_sum: f64,
     pub oos_races: usize,
@@ -58,7 +68,7 @@ pub struct WfoTrackRawOutcome {
     pub train_races: usize,
     pub test_races: usize,
     pub daily_ledger: Vec<(String, usize, f64, f64, usize, usize)>,
-    pub bet_outcomes: Vec<(f64, f64, bool, f64)>,
+    pub bet_outcomes: Vec<(f64, f64, bool, f64, f64)>,
     pub oos_brier_sum: f64,
     pub oos_log_loss_sum: f64,
     pub oos_races: usize,
@@ -70,7 +80,7 @@ pub struct WfoRawOutcome {
     pub data_end_date: Option<String>,
     pub folds: Vec<WfoFoldSummary>,
     pub daily_ledger: Vec<(String, usize, f64, f64, usize, usize)>,
-    pub bet_outcomes: Vec<(f64, f64, bool, f64)>,
+    pub bet_outcomes: Vec<(f64, f64, bool, f64, f64)>,
     pub segment_raws: BTreeMap<String, WfoSegmentRawOutcome>,
     pub track_raws: BTreeMap<String, WfoTrackRawOutcome>,
     pub oos_brier_sum: f64,
@@ -82,6 +92,7 @@ pub struct WfoRawOutcome {
     pub today_prediction_start: String,
     pub today_prediction_end: String,
     pub compute_device: String,
+    pub calibration_bins: Vec<CalibrationBin>,
 }
 
 /// Record precalcolato per velocizzare calibrazione temperatura/mercato e griglia soglie su `cal_idx`.
@@ -91,6 +102,9 @@ struct CachedCalRace {
     market_probs: Option<Vec<f64>>,
     aggio_pct: f64,
     winner_pos: Option<usize>,
+    place_slots: u32,
+    placed_flags: Vec<bool>,
+    place_payouts: Vec<Option<f64>>,
     weight: f64,
 }
 
@@ -136,7 +150,16 @@ fn usable_race_market(
     }
 }
 
-/// Costruisce il vettore PIT 12D, le quote valide e le probabilità di mercato de-vigate per una corsa.
+/// Converte un vettore PIT `f64` 16D in `f32` per il forward/training neurale.
+fn to_nn_vec(f: [f64; NN_INPUT_DIM]) -> [f32; NN_INPUT_DIM] {
+    let mut out = [0.0_f32; NN_INPUT_DIM];
+    for i in 0..NN_INPUT_DIM {
+        out[i] = f[i] as f32;
+    }
+    out
+}
+
+/// Costruisce il vettore PIT 16D, le quote valide e le probabilità di mercato de-vigate per una corsa.
 fn build_nn_race_features(
     race: &HistoricalRaceRecord,
     feats: &[[f64; NN_INPUT_DIM]],
@@ -146,14 +169,7 @@ fn build_nn_race_features(
     let (odds, market_probs, _) = usable_race_market(race, &active_idx, use_tote_if_missing);
     let nn_feats = active_idx
         .iter()
-        .map(|&idx| {
-            let f = feats.get(idx).copied().unwrap_or([0.0; NN_INPUT_DIM]);
-            [
-                f[0] as f32, f[1] as f32, f[2] as f32, f[3] as f32,
-                f[4] as f32, f[5] as f32, f[6] as f32, f[7] as f32,
-                f[8] as f32, f[9] as f32, f[10] as f32, f[11] as f32,
-            ]
-        })
+        .map(|&idx| to_nn_vec(feats.get(idx).copied().unwrap_or([0.0; NN_INPUT_DIM])))
         .collect();
     (active_idx, nn_feats, odds, market_probs)
 }
@@ -199,14 +215,7 @@ fn raw_race_logits(
     if let Some(nn) = p.neural_weights_for(race.discipline) {
         let race_x: Vec<[f32; NN_INPUT_DIM]> = active_idx
             .iter()
-            .map(|&idx| {
-                let f = feats.get(idx).copied().unwrap_or([0.0; NN_INPUT_DIM]);
-                [
-                    f[0] as f32, f[1] as f32, f[2] as f32, f[3] as f32,
-                    f[4] as f32, f[5] as f32, f[6] as f32, f[7] as f32,
-                    f[8] as f32, f[9] as f32, f[10] as f32, f[11] as f32,
-                ]
-            })
+            .map(|&idx| to_nn_vec(feats.get(idx).copied().unwrap_or([0.0; NN_INPUT_DIM])))
             .collect();
         let logits = if active_idx.len() <= 1 {
             vec![0.0; active_idx.len()]
@@ -251,7 +260,24 @@ fn score_race(
     (p_stat, p_final, odds, aggio_pct)
 }
 
-/// Seleziona al massimo `max_bets_per_race` cavalli ammissibili ordinati per edge decrescente.
+/// Calcola lo stake per la scommessa corrente (`Flat` oppure `FractionalKelly` arrotondato a `0.50 €`).
+fn compute_bet_stake(prob: f64, odds: f64, bankroll: f64, cfg: &WfoConfig) -> f64 {
+    match cfg.staking_mode {
+        StakingMode::Flat => cfg.stake_eur.max(1.0),
+        StakingMode::FractionalKelly => {
+            if odds <= 1.01 {
+                return cfg.stake_eur.max(1.0);
+            }
+            let f_kelly = ((prob * odds - 1.0) / (odds - 1.0).max(0.05)).clamp(0.0, 0.25);
+            let raw = bankroll.max(100.0) * cfg.kelly_fraction.clamp(0.05, 0.50) * f_kelly;
+            let rounded = (raw * 2.0).round() / 2.0;
+            rounded.clamp(1.0, (cfg.stake_eur * 3.0).max(1.0))
+        }
+    }
+}
+
+/// Seleziona al massimo `max_bets_per_race` cavalli ammissibili ordinati per edge decrescente,
+/// applicando la soglia di edge crescente con la quota (`min_edge_pct + edge_odds_slope * ln(q)`).
 fn select_bets_for_race(
     pf: &[f64],
     odds: &[Option<f64>],
@@ -270,11 +296,14 @@ fn select_bets_for_race(
     if aggio_pct > p.max_race_aggio_pct {
         return Vec::new();
     }
+    let slope = p.edge_odds_slope.max(0.0);
     let mut cands: Vec<(usize, f64)> = (0..pf.len())
         .filter_map(|k| {
             let q = odds[k].filter(|&v| v > 1.0 && v >= p.min_odds && v <= p.max_odds)?;
             let edge = (pf[k] * q - 1.0) * 100.0;
-            (pf[k] >= p.min_prob && edge >= p.min_edge_pct).then_some((k, edge))
+            let eff_min_edge = p.min_edge_pct + slope * q.ln();
+            (pf[k] >= p.min_prob && pf[k] <= p.max_prob && edge >= eff_min_edge && edge <= p.max_edge_pct)
+                .then_some((k, edge))
         })
         .collect();
     cands.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
@@ -323,6 +352,64 @@ fn compute_t2_aggio_profile(
         .collect();
     let global = (g_cnt > 0).then_some(g_sum / g_cnt as f64);
     (trk_map, seg_map, global)
+}
+
+/// Calcola la mediana di un vettore di osservazioni se ne contiene almeno `min_obs`, altrimenti `default`.
+fn median_or(mut vals: Vec<f64>, min_obs: usize, default: f64) -> f64 {
+    if vals.len() < min_obs {
+        return default;
+    }
+    vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mid = vals.len() / 2;
+    let m = if vals.len() % 2 == 0 {
+        0.5 * (vals[mid - 1] + vals[mid])
+    } else {
+        vals[mid]
+    };
+    m.clamp(1.10, 1.50)
+}
+
+/// Stima causalmente dal solo batch `t-2` l'aggio empirico del mercato Piazzato per 2 e 3 posti pagati.
+fn compute_t2_place_vig(
+    t2_idx: &[usize],
+    races: &[HistoricalRaceRecord],
+    use_tote_if_missing: bool,
+) -> (f64, f64) {
+    let mut v2 = Vec::new();
+    let mut v3 = Vec::new();
+    for &idx in t2_idx {
+        let race = &races[idx];
+        let active: Vec<usize> = race
+            .runners
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| !r.is_scratched)
+            .map(|(i, _)| i)
+            .collect();
+        let sl = place_slots_for_field(active.len());
+        if sl < 2 {
+            continue;
+        }
+        let (_, mp_opt, _) = usable_race_market(race, &active, use_tote_if_missing);
+        let Some(mp) = mp_opt else { continue };
+        let pm_place = harville_place_probabilities(&mp, sl as usize);
+        for (k, &ri) in active.iter().enumerate() {
+            let r = &race.runners[ri];
+            if !r.actual_finish_pos.is_some_and(|p| p <= sl) {
+                continue;
+            }
+            let Some(pay) = r.actual_place_payout_eur.filter(|&v| v > 1.0) else {
+                continue;
+            };
+            let implied = (1.0 / (pm_place[k].max(0.04) * pay)).clamp(1.02, 2.50);
+            if sl == 2 {
+                v2.push(implied);
+            } else {
+                v3.push(implied);
+            }
+        }
+    }
+    (median_or(v2, 15, 1.26), median_or(v3, 15, 1.24))
 }
 
 /// Assegna il peso inversamente proporzionale all'aggio `t-2` (priorità: ippodromo > segmento > globale).
@@ -428,12 +515,24 @@ fn precompute_cal_races(
             let (active, res_logits, odds, market_probs, aggio_pct, _) =
                 raw_race_logits(race, &pit[idx], base, use_tote);
             let winner_pos = active.iter().position(|&ri| race.runners[ri].actual_finish_pos == Some(1));
+            let place_slots = place_slots_for_field(active.len());
+            let placed_flags = active
+                .iter()
+                .map(|&ri| race.runners[ri].actual_finish_pos.is_some_and(|p| p <= place_slots))
+                .collect();
+            let place_payouts = active
+                .iter()
+                .map(|&ri| race.runners[ri].actual_place_payout_eur.filter(|&v| v > 1.0))
+                .collect();
             CachedCalRace {
                 res_logits,
                 odds,
                 market_probs,
                 aggio_pct,
                 winner_pos,
+                place_slots,
+                placed_flags,
+                place_payouts,
                 weight: cal_weights.get(pos).copied().unwrap_or(1.0) as f64,
             }
         })
@@ -484,16 +583,17 @@ fn split_train_fit_cal(train_idx: &[usize], races: &[HistoricalRaceRecord]) -> (
     (fit_idx, cal_idx, true)
 }
 
-/// Calibra temperatura e peso residuo su `cal_cache` entro `max_market_weight`, garantendo almeno 5 bet operative.
+/// Calibra temperatura (`0.25..=1.50`) e peso residuo (`0..=cap`) su `cal_cache` minimizzando la LogLoss
+/// regolarizzata (senza forzare puntate quando il mercato batte il modello). Restituisce `(params, cal_ll, market_ll)`.
 fn calibrate_temp_and_market_cached(
     cal_cache: &[CachedCalRace],
     mut base: ModelParams,
     cfg: &WfoConfig,
     prev_params: Option<&ModelParams>,
     is_nn: bool,
-) -> ModelParams {
-    let cap = cfg.max_market_weight.clamp(0.0, 0.95);
-    let mut wm_candidates: Vec<f64> = [0.0, 0.15, 0.30, 0.45, 0.60, 0.70, 0.80, 0.90]
+) -> (ModelParams, f64, f64) {
+    let cap = cfg.max_market_weight.clamp(0.0, 0.98);
+    let mut wm_candidates: Vec<f64> = [0.0, 0.20, 0.40, 0.60, 0.75, 0.85, 0.92, 0.96, 0.98]
         .into_iter()
         .filter(|&wm| wm <= cap + 1e-9)
         .collect();
@@ -501,22 +601,26 @@ fn calibrate_temp_and_market_cached(
         wm_candidates.push(cap);
     }
     let (ref_temp, ref_wm) = (
-        prev_params.map(|p| p.softmax_temp).unwrap_or(1.0),
-        prev_params.map(|p| p.market_weight).unwrap_or(0.0).min(cap),
+        prev_params.map(|p| p.softmax_temp).unwrap_or(0.90),
+        prev_params.map(|p| p.market_weight).unwrap_or(0.75).min(cap),
     );
-    let max_bpr = cfg.max_bets_per_race.clamp(1, 10);
-    let mut best_active: Option<(f64, (f64, f64))> = None;
-    let mut best_any: Option<(f64, (f64, f64))> = None;
-    for &temp in &[0.60, 0.85, 1.0, 1.25, 1.50, 2.0] {
+    let (mut mkt_ll_sum, mut mkt_w_sum) = (0.0_f64, 0.0_f64);
+    for cr in cal_cache {
+        if let (Some(ref mp), Some(w_pos)) = (&cr.market_probs, cr.winner_pos) {
+            if let Some(&pm) = mp.get(w_pos) {
+                mkt_ll_sum -= cr.weight * pm.clamp(1e-6, 1.0).ln();
+                mkt_w_sum += cr.weight;
+            }
+        }
+    }
+    let market_ll = if mkt_w_sum > 1e-9 { mkt_ll_sum / mkt_w_sum } else { f64::INFINITY };
+
+    let mut best_score = f64::INFINITY;
+    let mut best_ll = f64::INFINITY;
+    let mut best_pair = (base.softmax_temp.clamp(0.25, 1.50), base.market_weight.min(cap));
+    for &temp in &[0.25, 0.45, 0.70, 0.90, 1.15, 1.50] {
         for &wm in &wm_candidates {
-            let (mut brier, mut ll, mut w_sum, mut nb) = (0.0, 0.0, 0.0, 0usize);
-            let mut probe = base.clone();
-            probe.min_edge_pct = 3.0;
-            probe.min_prob = 0.08;
-            probe.min_odds = 1.8;
-            probe.max_odds = 15.0;
-            probe.max_race_aggio_pct = 55.0;
-            probe.max_bets_per_race = max_bpr;
+            let (mut brier, mut ll, mut w_sum) = (0.0, 0.0, 0.0);
             for cr in cal_cache {
                 let pf = probs_from_cached(cr, temp, wm, is_nn);
                 if let Some(w_pos) = cr.winner_pos {
@@ -527,33 +631,27 @@ fn calibrate_temp_and_market_cached(
                     ll -= cr.weight * pf[w_pos].clamp(1e-6, 1.0).ln();
                     w_sum += cr.weight;
                 }
-                if cfg.only_value_bets {
-                    nb += select_bets_for_race(&pf, &cr.odds, cr.aggio_pct, &probe, true).len();
-                } else {
-                    nb += 1;
-                }
             }
             if w_sum <= 1e-9 { continue; }
-            let reg = 0.004 * ((temp - ref_temp).powi(2) + (wm - ref_wm).powi(2));
-            let score = (ll / w_sum) + 0.5 * (brier / w_sum) + reg;
-            if best_any.map(|b| score < b.0).unwrap_or(true) {
-                best_any = Some((score, (temp, wm)));
-            }
-            if (!cfg.only_value_bets || nb >= 5) && best_active.map(|b| score < b.0).unwrap_or(true) {
-                best_active = Some((score, (temp, wm)));
+            let mean_ll = ll / w_sum;
+            let reg = 0.002 * ((temp - ref_temp).powi(2) + (wm - ref_wm).powi(2));
+            let score = mean_ll + 0.5 * (brier / w_sum) + reg;
+            if score < best_score {
+                best_score = score;
+                best_ll = mean_ll;
+                best_pair = (temp, wm);
             }
         }
     }
-    let best_pair = best_active
-        .or(best_any)
-        .map(|x| x.1)
-        .unwrap_or((base.softmax_temp, base.market_weight.min(cap)));
     base.softmax_temp = best_pair.0;
     base.market_weight = best_pair.1;
-    base
+    (base, best_ll, market_ll)
 }
 
-/// Ottimizza la griglia completa di soglie su `cal_cache` con multi-bet e obiettivo shape-aware (`R²` + Ulcer Index).
+/// Ottimizza la griglia di soglie su `cal_cache` nativamente sul mercato (`Win` o `Place`) con tetti
+/// anti-overconfidence, edge crescente con la quota, multi-bet e obiettivo shape-aware.
+/// Restituisce `(params, best_shape_r2, best_cal_profit, best_cal_bets)`.
+#[allow(clippy::too_many_arguments)]
 fn optimize_thresholds_cached(
     cal_cache: &[CachedCalRace],
     has_disjoint_cal: bool,
@@ -562,61 +660,119 @@ fn optimize_thresholds_cached(
     prev_params: Option<&ModelParams>,
     is_nn: bool,
     min_bets: usize,
-) -> (ModelParams, f64) {
+    t2_place_vig: (f64, f64),
+) -> (ModelParams, f64, f64, usize) {
+    let default_fb = match cfg.bet_market {
+        BetMarketKind::Place => (6.0, 0.14, 1.35, 6.0, 28.0),
+        BetMarketKind::Win => (6.0, 0.14, 2.0, 10.0, 28.0),
+    };
     let fallback = prev_params
         .map(|p| (p.min_edge_pct, p.min_prob, p.min_odds, p.max_odds, p.max_race_aggio_pct))
-        .unwrap_or((6.0, 0.14, 2.0, 10.0, 28.0));
+        .unwrap_or(default_fb);
     let max_bpr = cfg.max_bets_per_race.clamp(1, 10);
+    let slope = cfg.edge_odds_slope.max(0.0);
+    let max_p = (cfg.max_prob_pct / 100.0).clamp(0.15, 1.0);
+    let max_e = cfg.max_edge_pct.clamp(10.0, 500.0);
     base.max_bets_per_race = max_bpr;
+    base.edge_odds_slope = slope;
+    base.max_prob = max_p;
+    base.max_edge_pct = max_e;
+    base.bet_market = cfg.bet_market;
+    base.place_vig_slots2 = t2_place_vig.0;
+    base.place_vig_slots3 = t2_place_vig.1;
     if !has_disjoint_cal || cal_cache.is_empty() {
         base.min_edge_pct = fallback.0;
         base.min_prob = fallback.1;
         base.min_odds = fallback.2;
         base.max_odds = fallback.3;
         base.max_race_aggio_pct = fallback.4;
-        return (base, 0.0);
+        return (base, 0.0, 0.0, 0);
     }
 
     let cal_probs: Vec<Vec<f64>> = cal_cache
         .iter()
         .map(|cr| probs_from_cached(cr, base.softmax_temp.max(0.1), base.market_weight.clamp(0.0, 1.0), is_nn))
         .collect();
-    let cands_by_race: Vec<(f64, Vec<(f64, f64, f64, bool)>)> = cal_cache
+    let cands_by_race: Vec<(f64, Vec<(f64, f64, f64, f64, bool)>)> = cal_cache
         .iter()
         .zip(cal_probs.iter())
         .map(|(cr, pf)| {
-            let mut cands: Vec<(f64, f64, f64, bool)> = (0..pf.len())
-                .filter_map(|k| {
-                    let q = cr.odds[k].filter(|&v| v > 1.0)?;
-                    let edge = (pf[k] * q - 1.0) * 100.0;
-                    Some((q, pf[k], edge, cr.winner_pos == Some(k)))
-                })
-                .collect();
-            cands.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+            let mut cands: Vec<(f64, f64, f64, f64, bool)> = match cfg.bet_market {
+                BetMarketKind::Win => (0..pf.len())
+                    .filter_map(|k| {
+                        let q = cr.odds[k].filter(|&v| v > 1.0)?;
+                        let edge = (pf[k] * q - 1.0) * 100.0;
+                        Some((q, q, pf[k], edge, cr.winner_pos == Some(k)))
+                    })
+                    .collect(),
+                BetMarketKind::Place => {
+                    if cr.place_slots < 2 {
+                        Vec::new()
+                    } else if let Some(ref mp) = cr.market_probs {
+                        let p_place = harville_place_probabilities(pf, cr.place_slots as usize);
+                        let pm_place = harville_place_probabilities(mp, cr.place_slots as usize);
+                        let vig = if cr.place_slots <= 2 { t2_place_vig.0 } else { t2_place_vig.1 };
+                        (0..pf.len())
+                            .map(|k| {
+                                let q_sel = estimate_place_odds(pm_place[k], vig);
+                                let q_settle = cr.place_payouts.get(k).copied().flatten().unwrap_or(q_sel);
+                                let prob = p_place[k];
+                                let edge = (prob * q_sel - 1.0) * 100.0;
+                                let won = cr.placed_flags.get(k).copied().unwrap_or(false);
+                                (q_sel, q_settle, prob, edge, won)
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    }
+                }
+            };
+            cands.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal));
             (cr.aggio_pct, cands)
         })
         .collect();
+
+    let (min_o_grid, max_o_grid, mp_grid, edge_grid, min_gap): (&[f64], &[f64], &[f64], &[f64], f64) =
+        match cfg.bet_market {
+            BetMarketKind::Place => (
+                &[1.20, 1.45, 1.80, 2.30],
+                &[3.5, 5.5, 9.0],
+                &[0.08, 0.14, 0.22, 0.30],
+                &[3.0, 6.0, 10.0, 15.0, 20.0],
+                0.5,
+            ),
+            BetMarketKind::Win => (
+                &[1.8, 2.3, 2.8],
+                &[6.5, 10.0, 15.0],
+                &[0.08, 0.14, 0.20, 0.26],
+                &[3.0, 6.0, 10.0, 15.0, 20.0, 25.0],
+                1.0,
+            ),
+        };
 
     let max_bpr_usize = max_bpr as usize;
     let mut bet_pls: Vec<f64> = Vec::with_capacity(cal_cache.len() * max_bpr_usize);
     let mut best_obj = f64::NEG_INFINITY;
     let mut best_shape = 0.0_f64;
+    let mut best_prof = 0.0_f64;
+    let mut best_bets = 0usize;
     let mut best_t = None;
     for &max_agg in &[18.0, 22.0, 28.0, 55.0] {
-        for &min_o in &[1.8, 2.3, 2.8] {
-            for &max_o in &[6.5, 10.0, 15.0] {
-                if max_o <= min_o + 1.0 { continue; }
-                for &mp in &[0.08, 0.14, 0.20, 0.26] {
-                    for &edge in &[3.0, 6.0, 10.0, 15.0, 20.0, 25.0] {
+        for &min_o in min_o_grid {
+            for &max_o in max_o_grid {
+                if max_o <= min_o + min_gap { continue; }
+                for &mp in mp_grid {
+                    for &edge in edge_grid {
                         bet_pls.clear();
                         let (mut prof, mut exp_prof) = (0.0, 0.0);
                         for (agg, cands) in &cands_by_race {
                             if *agg > max_agg { continue; }
                             let mut taken = 0usize;
-                            for &(q, prob, e, won) in cands {
+                            for &(q_sel, q_settle, prob, e, won) in cands {
                                 if taken >= max_bpr_usize { break; }
-                                if q >= min_o && q <= max_o && prob >= mp && e >= edge {
-                                    let pl = if won { cfg.stake_eur * (q - 1.0) } else { -cfg.stake_eur };
+                                let eff_min_edge = edge + slope * q_sel.ln();
+                                if q_sel >= min_o && q_sel <= max_o && prob >= mp && prob <= max_p && e >= eff_min_edge && e <= max_e {
+                                    let pl = if won { cfg.stake_eur * (q_settle - 1.0) } else { -cfg.stake_eur };
                                     bet_pls.push(pl);
                                     exp_prof += cfg.stake_eur * (e / 100.0);
                                     prof += pl;
@@ -636,6 +792,8 @@ fn optimize_thresholds_cached(
                             if obj > best_obj {
                                 best_obj = obj;
                                 best_shape = signed_r2;
+                                best_prof = prof;
+                                best_bets = nb;
                                 best_t = Some((edge, mp, min_o, max_o, max_agg));
                             }
                         }
@@ -650,7 +808,7 @@ fn optimize_thresholds_cached(
     base.min_odds = chosen.2;
     base.max_odds = chosen.3;
     base.max_race_aggio_pct = chosen.4;
-    (base, best_shape)
+    (base, best_shape, best_prof, best_bets)
 }
 
 /// Ottimizza la griglia lineare su uno specifico insieme di indici `fit_idx` pesato `t-2`.
@@ -684,13 +842,15 @@ fn fit_linear_grid(
     best
 }
 
-/// Costruisce un `SegmentModelParams` completo di fingerprint pesi ed etichetta `model_label`.
+/// Costruisce un `SegmentModelParams` completo di fingerprint pesi, esito skill gate ed etichetta `model_label`.
 fn to_segment_model_params(
     p: &ModelParams,
     neural_weights: Option<NeuralWeights>,
     fit_races: usize,
     cal_shape_score: f64,
     model_label: &str,
+    skill_passed: bool,
+    cal_ll_gain: f64,
 ) -> SegmentModelParams {
     let has_neural = neural_weights.as_ref().is_some_and(NeuralWeights::is_compatible);
     let weight_hash = neural_weights.as_ref().map(neural_weights_fingerprint).unwrap_or(0);
@@ -716,6 +876,11 @@ fn to_segment_model_params(
         model_label: model_label.to_string(),
         skip_weights,
         linear_weights: [wf, ws, wa, wc],
+        edge_odds_slope: p.edge_odds_slope,
+        skill_passed,
+        cal_ll_gain,
+        max_prob: p.max_prob,
+        max_edge_pct: p.max_edge_pct,
     }
 }
 
@@ -737,6 +902,7 @@ fn optimize_on_train(
     t2_trk_aggio: &HashMap<String, f64>,
     t2_seg_aggio: &HashMap<(String, Discipline), f64>,
     t2_global_aggio: Option<f64>,
+    t2_place_vig: (f64, f64),
     races: &[HistoricalRaceRecord],
     pit: &[Vec<[f64; NN_INPUT_DIM]>],
     cfg: &WfoConfig,
@@ -748,12 +914,20 @@ fn optimize_on_train(
     total_units: usize,
     hooks: &WfoControlHooks<'_>,
 ) -> (ModelParams, String, bool) {
+    let min_fit = cfg.min_fit_races.max(3) as usize;
+    let max_p = (cfg.max_prob_pct / 100.0).clamp(0.15, 1.0);
+    let max_e = cfg.max_edge_pct.clamp(10.0, 500.0);
     let mut out = ModelParams {
         neural_weights: None,
         neural_weights_trotto: None,
         segment_models: BTreeMap::new(),
         track_models: BTreeMap::new(),
         max_bets_per_race: cfg.max_bets_per_race.clamp(1, 10),
+        max_prob: max_p,
+        max_edge_pct: max_e,
+        bet_market: cfg.bet_market,
+        place_vig_slots2: t2_place_vig.0,
+        place_vig_slots3: t2_place_vig.1,
         ..ModelParams::default()
     };
     if train_idx.is_empty() {
@@ -784,15 +958,25 @@ fn optimize_on_train(
         te.1.push(w);
     }
 
+    let (def_min_o, def_max_o) = match cfg.bet_market {
+        BetMarketKind::Place => (1.35, 6.0),
+        BetMarketKind::Win => (2.0, 10.0),
+    };
     let default_prior = |max_bpr: u32| ModelParams {
-        softmax_temp: 1.0,
-        market_weight: 0.0,
+        softmax_temp: 0.85,
+        market_weight: 0.75,
         min_edge_pct: 6.0,
+        edge_odds_slope: cfg.edge_odds_slope.max(0.0),
+        max_edge_pct: max_e,
         min_prob: 0.14,
-        min_odds: 2.0,
-        max_odds: 10.0,
+        max_prob: max_p,
+        min_odds: def_min_o,
+        max_odds: def_max_o,
         max_race_aggio_pct: 28.0,
         max_bets_per_race: max_bpr,
+        bet_market: cfg.bet_market,
+        place_vig_slots2: t2_place_vig.0,
+        place_vig_slots3: t2_place_vig.1,
         neural_weights: None,
         neural_weights_trotto: None,
         segment_models: BTreeMap::new(),
@@ -800,7 +984,7 @@ fn optimize_on_train(
         ..ModelParams::default()
     };
     let max_bpr = cfg.max_bets_per_race.clamp(1, 10);
-    let cap = cfg.max_market_weight.clamp(0.0, 0.95);
+    let cap = cfg.max_market_weight.clamp(0.0, 0.98);
 
     if cfg.model_kind == WfoModelKind::NeuralGpu {
         type TrackNnEntry = (
@@ -832,10 +1016,10 @@ fn optimize_on_train(
 
         let trk_datasets: Vec<(String, TrackNnEntry)> = nn_by_trk
             .into_iter()
-            .filter(|(_, e)| e.4.len() >= 5)
+            .filter(|(_, e)| e.4.len() >= min_fit)
             .collect();
         if trk_datasets.is_empty() {
-            return (out, "Rete Neurale GPU (nessun ippodromo idoneo ≥5 gare)".to_string(), true);
+            return (out, format!("Rete Neurale GPU (nessun ippodromo idoneo ≥{min_fit} gare)"), true);
         }
 
         let stopped_flag = std::cell::Cell::new(false);
@@ -862,11 +1046,36 @@ fn optimize_on_train(
         for (slot, (trk_k, (country, disc, track_code, track_name, tx_s, tw_s, tb_s, trw_s))) in
             trk_datasets.into_iter().enumerate()
         {
-            let tag = format!("{track_name} ({})", disc.as_code());
-            let cb_trk = mk_cb(tag, slot);
             let fit_cnt = tx_s.len();
+            // Complessità adattiva: sotto 40 gare di fit usa solo i 16 pesi skip (Lin16, 15 DOF)
+            let linear_only = fit_cnt < 40;
+            let base_label = if linear_only { "Lin16 Ippodromo" } else { "SA16 Ippodromo" };
+            let tag = format!("{track_name} ({}{})", disc.as_code(), if linear_only { "/L" } else { "" });
+            let cb_trk = mk_cb(tag, slot);
+
+            // Costruisce il slice di validazione disgiunto da `cal_by_trk` per Early Stopping
+            let (mut vx, mut vw, mut vb) = (Vec::new(), Vec::new(), Vec::new());
+            if has_disjoint_cal {
+                if let Some((ct_idx, _)) = cal_by_trk.get(&trk_k) {
+                    if ct_idx.len() >= 4 {
+                        for &cidx in ct_idx {
+                            let race = &races[cidx];
+                            let (active, xf, _, mp_opt) = build_nn_race_features(race, &pit[cidx], cfg.use_tote_odds_if_missing);
+                            let Some(mp) = mp_opt else { continue };
+                            let Some(w_rel) = active.iter().position(|&ri| race.runners[ri].actual_finish_pos == Some(1)) else { continue };
+                            vx.push(xf);
+                            vw.push(Some(w_rel));
+                            vb.push(centered_log_market(&mp));
+                        }
+                    }
+                }
+            }
+            let val_opt: Option<WfoValData<'_>> = (!vx.is_empty()).then_some((&vx, &vw, &vb));
+
             // Zero warm-start da modelli parent: ogni ippodromo è addestrato in modo indipendente (`init = None`)
-            let (trk_w, d) = train_nn(&tx_s, &tw_s, &tb_s, &trw_s, None, trk_epochs, cfg.nn_learning_rate, &cb_trk);
+            let (trk_w, d) = train_nn(
+                &tx_s, &tw_s, &tb_s, &trw_s, val_opt, None, linear_only, trk_epochs, cfg.nn_learning_rate, &cb_trk,
+            );
             if dev.is_empty() {
                 dev = d;
             }
@@ -889,12 +1098,21 @@ fn optimize_on_train(
                 Discipline::Trotto => trk_base.neural_weights_trotto = Some(trk_w.clone()),
             }
             trk_base.max_bets_per_race = max_bpr;
+            trk_base.edge_odds_slope = cfg.edge_odds_slope.max(0.0);
 
-            let (trk_tuned, trk_shape) = match cal_by_trk.get(&trk_k) {
+            let (trk_tuned, trk_shape, skill_passed, cal_ll_gain, final_label) = match cal_by_trk.get(&trk_k) {
                 Some((ct_idx, ct_w)) if has_disjoint_cal && ct_idx.len() >= 4 => {
                     let trk_cal_cache = precompute_cal_races(ct_idx, ct_w, races, pit, &trk_base, cfg.use_tote_odds_if_missing);
-                    let trk_cal = calibrate_temp_and_market_cached(&trk_cal_cache, trk_base, cfg, Some(&prior_ref), true);
-                    optimize_thresholds_cached(&trk_cal_cache, true, trk_cal, cfg, Some(&prior_ref), true, 3)
+                    let (trk_cal, cal_ll, mkt_ll) = calibrate_temp_and_market_cached(&trk_cal_cache, trk_base, cfg, Some(&prior_ref), true);
+                    let (tuned, shape, cal_prof, cal_bets) = optimize_thresholds_cached(&trk_cal_cache, true, trk_cal, cfg, Some(&prior_ref), true, 3, t2_place_vig);
+                    let ll_gain = if cal_ll.is_finite() && mkt_ll.is_finite() { mkt_ll - cal_ll } else { 0.0 };
+                    let passed = if cfg.enable_skill_gate {
+                        cal_ll < mkt_ll && cal_bets >= 3 && cal_prof > 0.0 && shape > 0.0
+                    } else {
+                        true
+                    };
+                    let lbl = if passed { base_label } else { "Astensione (Skill)" };
+                    (tuned, shape, passed, ll_gain, lbl)
                 }
                 _ => {
                     trk_base.softmax_temp = prior_ref.softmax_temp;
@@ -904,12 +1122,14 @@ fn optimize_on_train(
                     trk_base.min_odds = prior_ref.min_odds;
                     trk_base.max_odds = prior_ref.max_odds;
                     trk_base.max_race_aggio_pct = prior_ref.max_race_aggio_pct;
-                    (trk_base, 0.0)
+                    let passed = !cfg.enable_skill_gate;
+                    let lbl = if passed { base_label } else { "Astensione (Skill)" };
+                    (trk_base, 0.0, passed, 0.0, lbl)
                 }
             };
             out.track_models.insert(
                 trk_k,
-                to_segment_model_params(&trk_tuned, Some(trk_w), fit_cnt, trk_shape, "SA12 Ippodromo"),
+                to_segment_model_params(&trk_tuned, Some(trk_w), fit_cnt, trk_shape, final_label, skill_passed, cal_ll_gain),
             );
         }
         return (out, dev, true);
@@ -929,7 +1149,7 @@ fn optimize_on_train(
     }
 
     for (trk_k, (country, disc, track_code, pairs)) in &fit_by_trk {
-        if pairs.len() < 3 {
+        if pairs.len() < min_fit {
             continue;
         }
         let trk_fit_idx: Vec<usize> = pairs.iter().map(|x| x.0).collect();
@@ -939,11 +1159,25 @@ fn optimize_on_train(
             .unwrap_or_else(|| default_prior(max_bpr));
         let mut trk_base = fit_linear_grid(&trk_fit_idx, &trk_fit_w, races, pit, cfg, Some(&prior_ref), prior_ref.clone());
         trk_base.max_bets_per_race = max_bpr;
-        let (trk_tuned, trk_shape) = match cal_by_trk.get(trk_k) {
+        trk_base.edge_odds_slope = cfg.edge_odds_slope.max(0.0);
+        trk_base.max_prob = max_p;
+        trk_base.max_edge_pct = max_e;
+        trk_base.bet_market = cfg.bet_market;
+        trk_base.place_vig_slots2 = t2_place_vig.0;
+        trk_base.place_vig_slots3 = t2_place_vig.1;
+        let (trk_tuned, trk_shape, skill_passed, cal_ll_gain, final_label) = match cal_by_trk.get(trk_k) {
             Some((ct_idx, ct_w)) if has_disjoint_cal && ct_idx.len() >= 4 => {
                 let trk_cal_cache = precompute_cal_races(ct_idx, ct_w, races, pit, &trk_base, cfg.use_tote_odds_if_missing);
-                let trk_cal = calibrate_temp_and_market_cached(&trk_cal_cache, trk_base, cfg, Some(&prior_ref), false);
-                optimize_thresholds_cached(&trk_cal_cache, true, trk_cal, cfg, Some(&prior_ref), false, 3)
+                let (trk_cal, cal_ll, mkt_ll) = calibrate_temp_and_market_cached(&trk_cal_cache, trk_base, cfg, Some(&prior_ref), false);
+                let (tuned, shape, cal_prof, cal_bets) = optimize_thresholds_cached(&trk_cal_cache, true, trk_cal, cfg, Some(&prior_ref), false, 3, t2_place_vig);
+                let ll_gain = if cal_ll.is_finite() && mkt_ll.is_finite() { mkt_ll - cal_ll } else { 0.0 };
+                let passed = if cfg.enable_skill_gate {
+                    cal_ll < mkt_ll && cal_bets >= 3 && cal_prof > 0.0 && shape > 0.0
+                } else {
+                    true
+                };
+                let lbl = if passed { "Lin. Ippodromo" } else { "Astensione (Skill)" };
+                (tuned, shape, passed, ll_gain, lbl)
             }
             _ => {
                 trk_base.softmax_temp = prior_ref.softmax_temp;
@@ -953,12 +1187,14 @@ fn optimize_on_train(
                 trk_base.min_odds = prior_ref.min_odds;
                 trk_base.max_odds = prior_ref.max_odds;
                 trk_base.max_race_aggio_pct = prior_ref.max_race_aggio_pct;
-                (trk_base, 0.0)
+                let passed = !cfg.enable_skill_gate;
+                let lbl = if passed { "Lin. Ippodromo" } else { "Astensione (Skill)" };
+                (trk_base, 0.0, passed, 0.0, lbl)
             }
         };
         out.track_models.insert(
             trk_k.clone(),
-            to_segment_model_params(&trk_tuned, None, trk_fit_idx.len(), trk_shape, "Lin. Ippodromo"),
+            to_segment_model_params(&trk_tuned, None, trk_fit_idx.len(), trk_shape, final_label, skill_passed, cal_ll_gain),
         );
     }
     (out, "CPU — Griglia Lineare (per Ippodromo)".to_string(), true)
@@ -1022,7 +1258,7 @@ pub fn run_walk_forward(
         train_races: usize,
         test_races: usize,
         daily_map: BTreeMap<String, (usize, f64, f64, usize, usize)>,
-        bet_outcomes: Vec<(f64, f64, bool, f64)>,
+        bet_outcomes: Vec<(f64, f64, bool, f64, f64)>,
         oos_brier_sum: f64,
         oos_log_loss_sum: f64,
         oos_races: usize,
@@ -1038,13 +1274,18 @@ pub fn run_walk_forward(
         train_races: usize,
         test_races: usize,
         daily_map: BTreeMap<String, (usize, f64, f64, usize, usize)>,
-        bet_outcomes: Vec<(f64, f64, bool, f64)>,
+        bet_outcomes: Vec<(f64, f64, bool, f64, f64)>,
         oos_brier_sum: f64,
         oos_log_loss_sum: f64,
         oos_races: usize,
     }
     let mut overall_seg_map: BTreeMap<String, OverallSegAcc> = BTreeMap::new();
     let mut overall_trk_map: BTreeMap<String, OverallTrkAcc> = BTreeMap::new();
+    // Storico OOS strettamente dei fold precedenti (< pos) per la Blacklist causale degli ippodromi
+    let mut prior_track_oos: HashMap<String, (usize, f64, f64)> = HashMap::new(); // (bets, stake_sum, profit_sum)
+    let mut cum_real_profit = 0.0_f64;
+    // 10 decili di calibrazione: (count, sum_pred_p, sum_won, bet_cnt, bet_stake, bet_ev, bet_pl)
+    let mut cal_bins_acc: [(usize, f64, usize, usize, f64, f64, f64); 10] = [(0, 0.0, 0, 0, 0.0, 0.0, 0.0); 10];
 
     for (pos, w) in windows.iter().enumerate() {
         let fold_label = format!("Fold #{}/{n_windows} ({} / {})", pos + 1, w.test_start, w.test_end);
@@ -1063,6 +1304,7 @@ pub fn run_walk_forward(
         let t2_end = train_start - Duration::days(1);
         let t2_idx: Vec<usize> = race_dates.iter().filter(|x| x.1 >= t2_start && x.1 <= t2_end).map(|x| x.0).collect();
         let (t2_trk_aggio, t2_seg_aggio, t2_global_aggio) = compute_t2_aggio_profile(&t2_idx, races, cfg.use_tote_odds_if_missing);
+        let t2_place_vig = compute_t2_place_vig(&t2_idx, races, cfg.use_tote_odds_if_missing);
 
         let train_idx: Vec<usize> = race_dates.iter().filter(|x| x.1 >= train_start && x.1 <= train_end).map(|x| x.0).collect();
         let mut test_idx: Vec<usize> = race_dates.iter().filter(|x| x.1 >= test_start && x.1 <= eval_end).map(|x| x.0).collect();
@@ -1074,12 +1316,24 @@ pub fn run_walk_forward(
                 .then_with(|| races[a].race_db_id.cmp(&races[b].race_db_id))
         });
 
-        let (params, dev, keep_going) = optimize_on_train(
-            &train_idx, &t2_trk_aggio, &t2_seg_aggio, t2_global_aggio, races, pit, cfg,
+        let (mut params, dev, keep_going) = optimize_on_train(
+            &train_idx, &t2_trk_aggio, &t2_seg_aggio, t2_global_aggio, t2_place_vig, races, pit, cfg,
             prev_params.as_ref(), train_nn, &fold_label, base_unit, units_per_fold, total_units, hooks,
         );
         if !dev.is_empty() { compute_device = dev; }
         if !keep_going { break; }
+
+        // Blacklist causale basata esclusivamente sui fold precedenti (< pos)
+        if cfg.enable_causal_blacklist {
+            for (tk, trk) in &mut params.track_models {
+                if let Some(&(pb, ps, pp)) = prior_track_oos.get(tk) {
+                    if pb >= 10 && ps > 1e-9 && (pp / ps) * 100.0 < -15.0 {
+                        trk.skill_passed = false;
+                        trk.model_label = "Blacklist OOS".to_string();
+                    }
+                }
+            }
+        }
 
         let mut train_cnt_by_trk: HashMap<String, usize> = HashMap::new();
         for &ridx in &train_idx {
@@ -1100,6 +1354,7 @@ pub fn run_walk_forward(
             test_races: usize,
             bets: usize,
             wins: usize,
+            stake_total_eur: f64,
             profit_eur: f64,
             expected_profit_eur: f64,
             brier_sum: f64,
@@ -1121,7 +1376,15 @@ pub fn run_walk_forward(
             let resolved = params.resolve_track_model(&country, race.discipline, &race.track_code);
             let (has_trk_ded, model_used) = match &resolved {
                 Some((_, lbl)) => (true, lbl.clone()),
-                None => (false, "Non addestrato".to_string()),
+                None => {
+                    let lbl = params
+                        .track_models
+                        .get(&trk_k)
+                        .filter(|t| !t.skill_passed && !t.model_label.is_empty())
+                        .map(|t| t.model_label.clone())
+                        .unwrap_or_else(|| "Non addestrato".to_string());
+                    (false, lbl)
+                }
             };
 
             let f_trk = fold_trk_map.entry(trk_k.clone()).or_insert_with(|| FoldTrkAcc {
@@ -1133,7 +1396,7 @@ pub fn run_walk_forward(
                 has_dedicated_model: has_trk_ded,
                 model_label: model_used.clone(),
                 train_races: trk_train,
-                test_races: 0, bets: 0, wins: 0, profit_eur: 0.0, expected_profit_eur: 0.0,
+                test_races: 0, bets: 0, wins: 0, stake_total_eur: 0.0, profit_eur: 0.0, expected_profit_eur: 0.0,
                 brier_sum: 0.0, ll_sum: 0.0, prob_races: 0, bet_pls: Vec::new(),
             });
             f_trk.test_races += 1;
@@ -1160,7 +1423,7 @@ pub fn run_walk_forward(
             }
 
             let Some((eff_params, _)) = resolved else {
-                // Ippodromo non addestrato: zero puntate e nessun fallback a Paese o Disciplina
+                // Ippodromo non addestrato, in astensione skill o blacklist: zero puntate e nessun fallback
                 continue;
             };
 
@@ -1171,26 +1434,82 @@ pub fn run_walk_forward(
                 for (k, &prob) in pf.iter().enumerate() {
                     let y = if k == w_pos { 1.0 } else { 0.0 };
                     r_brier += (prob - y).powi(2);
+                    if cfg.bet_market == BetMarketKind::Win {
+                        let bi = ((prob.clamp(0.0, 0.9999) * 10.0) as usize).min(9);
+                        cal_bins_acc[bi].0 += 1;
+                        cal_bins_acc[bi].1 += prob;
+                        if k == w_pos { cal_bins_acc[bi].2 += 1; }
+                    }
                 }
                 let r_ll = -pf[w_pos].clamp(1e-6, 1.0).ln();
                 f_trk.brier_sum += r_brier; f_trk.ll_sum += r_ll; f_trk.prob_races += 1;
                 o_trk.oos_brier_sum += r_brier; o_trk.oos_log_loss_sum += r_ll; o_trk.oos_races += 1;
             }
 
-            for k in select_bets_for_race(&pf, &odds, aggio_pct, &eff_params, cfg.only_value_bets) {
-                let Some(q) = odds[k].filter(|&v| v > 1.0) else { continue };
+            let (sel_probs, sel_odds, slots) = match cfg.bet_market {
+                BetMarketKind::Win => (pf.clone(), odds.clone(), 1u32),
+                BetMarketKind::Place => {
+                    let sl = place_slots_for_field(active.len());
+                    if sl < 2 {
+                        (vec![0.0; active.len()], vec![None; active.len()], sl)
+                    } else {
+                        let p_place = harville_place_probabilities(&pf, sl as usize);
+                        let vig = if sl <= 2 { t2_place_vig.0 } else { t2_place_vig.1 };
+                        for (k, &pp) in p_place.iter().enumerate() {
+                            if race.runners[active[k]].actual_finish_pos.is_some() {
+                                let bi = ((pp.clamp(0.0, 0.9999) * 10.0) as usize).min(9);
+                                cal_bins_acc[bi].0 += 1;
+                                cal_bins_acc[bi].1 += pp;
+                                if race.runners[active[k]].actual_finish_pos.is_some_and(|pos| pos <= sl) {
+                                    cal_bins_acc[bi].2 += 1;
+                                }
+                            }
+                        }
+                        let mp_opt = de_vig_odds(&odds, 0.90);
+                        let q_place_est: Vec<Option<f64>> = match mp_opt {
+                            Some(mp) => {
+                                let pm_place = harville_place_probabilities(&mp, sl as usize);
+                                pm_place.iter().map(|&pp| Some(estimate_place_odds(pp, vig))).collect()
+                            }
+                            None => vec![None; active.len()],
+                        };
+                        (p_place, q_place_est, sl)
+                    }
+                }
+            };
+
+            for k in select_bets_for_race(&sel_probs, &sel_odds, aggio_pct, &eff_params, cfg.only_value_bets) {
+                let Some(q_sel) = sel_odds[k].filter(|&v| v > 1.0) else { continue };
                 let runner = &race.runners[active[k]];
-                let won = runner.actual_finish_pos == Some(1);
-                let pl = if won { cfg.stake_eur * (q - 1.0) } else { -cfg.stake_eur };
-                let expected_pl = cfg.stake_eur * (pf[k] * q - 1.0);
+                let won = match cfg.bet_market {
+                    BetMarketKind::Win => runner.actual_finish_pos == Some(1),
+                    BetMarketKind::Place => runner.actual_finish_pos.map(|pos| pos <= slots).unwrap_or(false),
+                };
+                let bankroll = (1000.0 + cum_real_profit).max(100.0);
+                let stake = compute_bet_stake(sel_probs[k], q_sel, bankroll, cfg);
+                let q_settle = match cfg.bet_market {
+                    BetMarketKind::Win => q_sel,
+                    BetMarketKind::Place => runner.actual_place_payout_eur.filter(|&v| v > 1.0).unwrap_or(q_sel),
+                };
+                let pl = if won { stake * (q_settle - 1.0) } else { -stake };
+                let expected_pl = stake * (sel_probs[k] * q_sel - 1.0);
+                cum_real_profit += pl;
+
+                let bi = ((sel_probs[k].clamp(0.0, 0.9999) * 10.0) as usize).min(9);
+                cal_bins_acc[bi].3 += 1;
+                cal_bins_acc[bi].4 += stake;
+                cal_bins_acc[bi].5 += expected_pl;
+                cal_bins_acc[bi].6 += pl;
+
                 f_bet_pls.push(pl);
                 fold_seg_bet_pls.entry(seg_k.clone()).or_default().push(pl);
-                bet_outcomes.push((pl, expected_pl, won, q));
+                bet_outcomes.push((pl, expected_pl, won, q_settle, stake));
 
                 f_trk.bets += 1; if won { f_trk.wins += 1; }
+                f_trk.stake_total_eur += stake;
                 f_trk.profit_eur += pl; f_trk.expected_profit_eur += expected_pl; f_trk.bet_pls.push(pl);
 
-                o_trk.bet_outcomes.push((pl, expected_pl, won, q));
+                o_trk.bet_outcomes.push((pl, expected_pl, won, q_settle, stake));
                 let ot_e = o_trk.daily_map.entry(race.meeting_date.clone()).or_insert((fold_idx, 0.0, 0.0, 0, 0));
                 ot_e.1 += pl; ot_e.2 += expected_pl; ot_e.3 += 1; if won { ot_e.4 += 1; }
 
@@ -1202,7 +1521,7 @@ pub fn run_walk_forward(
                     train_races: 0, test_races: 0, daily_map: BTreeMap::new(), bet_outcomes: Vec::new(),
                     oos_brier_sum: 0.0, oos_log_loss_sum: 0.0, oos_races: 0,
                 });
-                o_seg.bet_outcomes.push((pl, expected_pl, won, q));
+                o_seg.bet_outcomes.push((pl, expected_pl, won, q_settle, stake));
 
                 f_bet_details.push(WfoFoldBetDetail {
                     race_date: race.meeting_date.clone(),
@@ -1213,22 +1532,23 @@ pub fn run_walk_forward(
                     race_number: race.race_number,
                     horse_name: runner.horse_name.clone(),
                     saddle_number: runner.saddle_number,
-                    odds: q,
-                    prob_win_pct: pf[k] * 100.0,
-                    edge_pct: (pf[k] * q - 1.0) * 100.0,
-                    stake_eur: cfg.stake_eur,
+                    odds: q_settle,
+                    prob_win_pct: sel_probs[k] * 100.0,
+                    edge_pct: (sel_probs[k] * q_sel - 1.0) * 100.0,
+                    stake_eur: stake,
                     expected_profit_eur: expected_pl,
                     profit_eur: pl,
                     won,
                     actual_finish_pos: runner.actual_finish_pos,
                     model_used: model_used.clone(),
+                    bet_market: cfg.bet_market,
                 });
             }
         }
 
         // Aggregazione strettamente algebrica di Fold e Paese/Disciplina a partire dai soli ippodromi
         let (mut fb, mut fll, mut fc) = (0.0, 0.0, 0usize);
-        let (mut f_prof, mut f_exp_prof, mut f_bets, mut f_wins) = (0.0, 0.0, 0usize, 0usize);
+        let (mut f_prof, mut f_exp_prof, mut f_bets, mut f_wins, mut f_stake) = (0.0, 0.0, 0usize, 0usize, 0.0);
         for (trk_k, f_trk) in &fold_trk_map {
             fb += f_trk.brier_sum;
             fll += f_trk.ll_sum;
@@ -1237,8 +1557,15 @@ pub fn run_walk_forward(
             f_exp_prof += f_trk.expected_profit_eur;
             f_bets += f_trk.bets;
             f_wins += f_trk.wins;
+            f_stake += f_trk.stake_total_eur;
             if let Some(o_trk) = overall_trk_map.get_mut(trk_k) {
                 o_trk.train_races += f_trk.train_races;
+            }
+            if f_trk.bets > 0 {
+                let pe = prior_track_oos.entry(trk_k.clone()).or_insert((0, 0.0, 0.0));
+                pe.0 += f_trk.bets;
+                pe.1 += f_trk.stake_total_eur;
+                pe.2 += f_trk.profit_eur;
             }
         }
         oos_brier_sum += fb;
@@ -1263,7 +1590,7 @@ pub fn run_walk_forward(
         }
         let mut fold_seg_sums: BTreeMap<String, FoldSegSum> = BTreeMap::new();
         for (trk_k, a) in fold_trk_map {
-            let s_tot = a.bets as f64 * cfg.stake_eur;
+            let s_tot = a.stake_total_eur;
             let (s_r2, _s_ui, s_dd) = compute_equity_shape_metrics(&a.bet_pls, cfg.stake_eur);
             let trk_summary = WfoSegmentSummary {
                 segment_key: trk_k, country: a.country.clone(), discipline: a.discipline,
@@ -1336,7 +1663,7 @@ pub fn run_walk_forward(
         });
 
         let (fold_shape, _, _) = compute_equity_shape_metrics(&f_bet_pls, cfg.stake_eur);
-        let stake_tot = f_bets as f64 * cfg.stake_eur;
+        let stake_tot = f_stake;
         folds.push(WfoFoldSummary {
             fold_index: fold_idx,
             is_today_window: w.contains_today,
@@ -1447,6 +1774,21 @@ pub fn run_walk_forward(
         })
         .collect();
 
+    let calibration_bins: Vec<CalibrationBin> = cal_bins_acc
+        .iter()
+        .enumerate()
+        .map(|(i, &(cnt, sp, sw, bc, bs, bev, bpl))| CalibrationBin {
+            bin_low: (i as f64) * 10.0,
+            bin_high: ((i + 1) as f64) * 10.0,
+            count: cnt,
+            avg_pred_prob: if cnt > 0 { (sp / cnt as f64) * 100.0 } else { 0.0 },
+            actual_win_rate: if cnt > 0 { (sw as f64 / cnt as f64) * 100.0 } else { 0.0 },
+            bet_count: bc,
+            avg_ev_roi_pct: if bs > 1e-9 { (bev / bs) * 100.0 } else { 0.0 },
+            actual_roi_pct: if bs > 1e-9 { (bpl / bs) * 100.0 } else { 0.0 },
+        })
+        .collect();
+
     Ok(WfoRawOutcome {
         data_start_date: Some(start_str),
         data_end_date: Some(d_max.format("%Y-%m-%d").to_string()),
@@ -1460,6 +1802,7 @@ pub fn run_walk_forward(
         today_backtest_start: tb_s, today_backtest_end: tb_e,
         today_prediction_start: tp_s, today_prediction_end: tp_e,
         compute_device,
+        calibration_bins,
     })
 }
 
@@ -1468,15 +1811,23 @@ mod tests {
     use super::*;
     use ippica_contracts::HistoricalRunnerRecord;
 
-    /// Helper sintetico per creare un partente di test 12D.
+    /// Helper sintetico per creare un partente di test 16D.
     fn mk_runner(id: &str, saddle: u32, q_pre: Option<f64>, q_tote: Option<f64>, scr: bool, pos: Option<u32>) -> HistoricalRunnerRecord {
         HistoricalRunnerRecord {
             horse_id: id.into(), horse_name: id.into(), saddle_number: Some(saddle), draw_stall: Some(saddle),
             is_scratched: scr, entry_distance_m: None, weight_kg: Some(57.0), rating_current: Some(75.0),
-            odds_pre_race: q_pre, actual_tote_odds: q_tote, actual_finish_pos: pos,
-            actual_time_or_margin: None, driver_jockey_key: None, trainer_key: None,
+            odds_pre_race: q_pre, odds_opening: None, actual_tote_odds: q_tote, actual_place_payout_eur: None,
+            actual_finish_pos: pos, actual_time_or_margin: None, driver_jockey_key: None, trainer_key: None,
             recent_form_code: None, age: Some(4), sex: Some("c".into()), equipment: None,
         }
+    }
+
+    /// Dummy trainer compatibile con la firma estesa (`val_data` + `linear_only`).
+    fn dummy_trainer(
+        _: &[Vec<[f32; NN_INPUT_DIM]>], _: &[Option<usize>], _: &[Vec<f32>], _: &[f32],
+        _: Option<WfoValData<'_>>, _: Option<&NeuralWeights>, _: bool, _: u32, _: f32, _: &dyn Fn(u32, u32) -> bool,
+    ) -> (NeuralWeights, String) {
+        (NeuralWeights::init_deterministic(), "dummy".into())
     }
 
     /// Verifica che i fold partano dal 1° giorno di dati e avanzino fino alla finestra odierna.
@@ -1487,14 +1838,13 @@ mod tests {
             race_db_id: d, meeting_date: (start + Duration::days(d)).format("%Y-%m-%d").to_string(),
             track_code: "IT1".into(), track_name: "Roma".into(), discipline: Discipline::Galoppo,
             is_foreign: false, race_number: 1, prize_eur: Some(8000.0), distance_m: Some(1600),
-            going: Some("Buono".into()), win_payout_eur: Some(2.4),
+            track_type: None, going: Some("Buono".into()), win_payout_eur: Some(2.4),
             runners: vec![mk_runner("A", 1, Some(2.4), Some(2.4), false, Some(1)), mk_runner("B", 2, Some(1.5), Some(1.5), false, Some(2))],
         }).collect();
         let pit = vec![vec![[1.0; NN_INPUT_DIM], [-1.0; NN_INPUT_DIM]]; 18];
-        let cfg = WfoConfig { backtest_window_days: 5, prediction_window_days: 4, today_date: "2026-12-27".into(), model_kind: WfoModelKind::LinearGrid, ..Default::default() };
-        let dummy = |_: &[Vec<[f32; NN_INPUT_DIM]>], _: &[Option<usize>], _: &[Vec<f32>], _: &[f32], _: Option<&NeuralWeights>, _: u32, _: f32, _: &dyn Fn(u32, u32) -> bool| (NeuralWeights::init_deterministic(), "dummy".into());
+        let cfg = WfoConfig { backtest_window_days: 5, prediction_window_days: 4, today_date: "2026-12-27".into(), model_kind: WfoModelKind::LinearGrid, enable_skill_gate: false, ..Default::default() };
         let hooks = WfoControlHooks { wait_if_paused_or_stopped: &|_| true, on_progress: &|_, _, _| {} };
-        let res = run_walk_forward(&races, &pit, &cfg, &dummy, &hooks).unwrap();
+        let res = run_walk_forward(&races, &pit, &cfg, &dummy_trainer, &hooks).unwrap();
         assert_eq!(res.folds.first().unwrap().train_start, "2026-12-10");
         assert!(res.folds.last().unwrap().is_today_window);
         let sum_exp_folds: f64 = res.folds.iter().map(|f| f.expected_profit_eur).sum();
@@ -1513,7 +1863,7 @@ mod tests {
             race_db_id: d, meeting_date: (start + Duration::days(d)).format("%Y-%m-%d").to_string(),
             track_code: "IT1".into(), track_name: "Roma".into(), discipline: Discipline::Galoppo,
             is_foreign: false, race_number: 1, prize_eur: Some(8000.0), distance_m: Some(1600),
-            going: Some("Buono".into()), win_payout_eur: Some(2.4),
+            track_type: None, going: Some("Buono".into()), win_payout_eur: Some(2.4),
             runners: vec![mk_runner("A", 1, Some(2.4), Some(2.4), false, Some(1)), mk_runner("B", 2, Some(1.5), Some(1.5), false, Some(2))],
         }).collect();
         let pit = vec![vec![[1.0; NN_INPUT_DIM], [-1.0; NN_INPUT_DIM]]; 18];
@@ -1527,9 +1877,8 @@ mod tests {
             wait_if_paused_or_stopped: &|_| { while pause.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst) { std::thread::sleep(StdDur::from_millis(20)); } !stop.load(Ordering::SeqCst) },
             on_progress: &|done, _, _| { seen.set(done); if done >= 10 { stop.store(true, Ordering::SeqCst); } },
         };
-        let cfg = WfoConfig { backtest_window_days: 5, prediction_window_days: 4, today_date: "2026-12-27".into(), model_kind: WfoModelKind::LinearGrid, ..Default::default() };
-        let dummy = |_: &[Vec<[f32; NN_INPUT_DIM]>], _: &[Option<usize>], _: &[Vec<f32>], _: &[f32], _: Option<&NeuralWeights>, _: u32, _: f32, _: &dyn Fn(u32, u32) -> bool| (NeuralWeights::init_deterministic(), "dummy".into());
-        let res = run_walk_forward(&races, &pit, &cfg, &dummy, &hooks).unwrap();
+        let cfg = WfoConfig { backtest_window_days: 5, prediction_window_days: 4, today_date: "2026-12-27".into(), model_kind: WfoModelKind::LinearGrid, enable_skill_gate: false, ..Default::default() };
+        let res = run_walk_forward(&races, &pit, &cfg, &dummy_trainer, &hooks).unwrap();
         assert!(t0.elapsed() >= StdDur::from_millis(100));
         assert_eq!(res.folds.len(), 1);
         assert!(seen.get() >= 10);
@@ -1548,7 +1897,7 @@ mod tests {
                 races.push(HistoricalRaceRecord {
                     race_db_id: d * 10 + rno, meeting_date: ds.clone(), track_code: "IT1".into(), track_name: "Roma".into(),
                     discipline: Discipline::Galoppo, is_foreign: false, race_number: rno as u32 + 1, prize_eur: Some(8000.0),
-                    distance_m: Some(1600), going: Some("Buono".into()), win_payout_eur: Some(2.2),
+                    distance_m: Some(1600), track_type: None, going: Some("Buono".into()), win_payout_eur: Some(2.2),
                     runners: vec![
                         mk_runner("A", 1, Some(2.2), Some(2.2), false, Some(if a_wins { 1 } else { 2 })),
                         mk_runner("B", 2, Some(1.55), Some(1.55), false, Some(if a_wins { 2 } else { 1 })),
@@ -1557,10 +1906,9 @@ mod tests {
                 pit.push(if a_wins { vec![[1.0; NN_INPUT_DIM], [-1.0; NN_INPUT_DIM]] } else { vec![[-0.6; NN_INPUT_DIM], [0.6; NN_INPUT_DIM]] });
             }
         }
-        let cfg = WfoConfig { backtest_window_days: 8, prediction_window_days: 5, today_date: "2026-12-24".into(), model_kind: WfoModelKind::LinearGrid, ..Default::default() };
-        let dummy = |_: &[Vec<[f32; NN_INPUT_DIM]>], _: &[Option<usize>], _: &[Vec<f32>], _: &[f32], _: Option<&NeuralWeights>, _: u32, _: f32, _: &dyn Fn(u32, u32) -> bool| (NeuralWeights::init_deterministic(), "dummy".into());
+        let cfg = WfoConfig { backtest_window_days: 8, prediction_window_days: 5, today_date: "2026-12-24".into(), model_kind: WfoModelKind::LinearGrid, enable_skill_gate: false, ..Default::default() };
         let hooks = WfoControlHooks { wait_if_paused_or_stopped: &|_| true, on_progress: &|_, _, _| {} };
-        let base = run_walk_forward(&races, &pit, &cfg, &dummy, &hooks).unwrap();
+        let base = run_walk_forward(&races, &pit, &cfg, &dummy_trainer, &hooks).unwrap();
         let cutoff = base.folds[1].test_start.clone();
         let mut mutated = races.clone();
         for r in &mut mutated {
@@ -1569,7 +1917,7 @@ mod tests {
                 r.runners[0].odds_pre_race = Some(99.0); r.runners[1].odds_pre_race = Some(1.05);
             }
         }
-        let after = run_walk_forward(&mutated, &pit, &cfg, &dummy, &hooks).unwrap();
+        let after = run_walk_forward(&mutated, &pit, &cfg, &dummy_trainer, &hooks).unwrap();
         assert_eq!(base.folds[0].params, after.folds[0].params);
         assert_eq!(base.folds[1].params, after.folds[1].params);
     }
@@ -1582,14 +1930,13 @@ mod tests {
             race_db_id: d, meeting_date: (start + Duration::days(d)).format("%Y-%m-%d").to_string(),
             track_code: "IT1".into(), track_name: "Roma".into(), discipline: Discipline::Galoppo,
             is_foreign: false, race_number: 1, prize_eur: Some(8000.0), distance_m: Some(1600),
-            going: Some("Buono".into()), win_payout_eur: Some(2.4),
+            track_type: None, going: Some("Buono".into()), win_payout_eur: Some(2.4),
             runners: vec![mk_runner("A", 1, Some(2.4), Some(2.4), false, Some(1)), mk_runner("B", 2, Some(1.5), Some(1.5), false, Some(2))],
         }).collect();
         let pit = vec![vec![[1.0; NN_INPUT_DIM], [-1.0; NN_INPUT_DIM]]; 20];
-        let cfg = WfoConfig { backtest_window_days: 5, prediction_window_days: 4, today_date: "2026-12-27".into(), model_kind: WfoModelKind::LinearGrid, ..Default::default() };
-        let dummy = |_: &[Vec<[f32; NN_INPUT_DIM]>], _: &[Option<usize>], _: &[Vec<f32>], _: &[f32], _: Option<&NeuralWeights>, _: u32, _: f32, _: &dyn Fn(u32, u32) -> bool| (NeuralWeights::init_deterministic(), "dummy".into());
+        let cfg = WfoConfig { backtest_window_days: 5, prediction_window_days: 4, today_date: "2026-12-27".into(), model_kind: WfoModelKind::LinearGrid, enable_skill_gate: false, ..Default::default() };
         let hooks = WfoControlHooks { wait_if_paused_or_stopped: &|_| true, on_progress: &|_, _, _| {} };
-        let res = run_walk_forward(&races, &pit, &cfg, &dummy, &hooks).unwrap();
+        let res = run_walk_forward(&races, &pit, &cfg, &dummy_trainer, &hooks).unwrap();
         assert_eq!(res.data_end_date.as_deref(), Some("2027-01-03"));
         assert!(res.today_prediction_end >= "2027-01-03".to_string());
     }
@@ -1600,7 +1947,7 @@ mod tests {
         let mk_race = |id: i64, payout: Option<f64>, runners: Vec<HistoricalRunnerRecord>| HistoricalRaceRecord {
             race_db_id: id, meeting_date: "2026-12-10".into(), track_code: "US1".into(), track_name: "Gulfstream".into(),
             discipline: Discipline::Galoppo, is_foreign: true, race_number: id as u32, prize_eur: Some(10000.0),
-            distance_m: Some(1600), going: Some("Good".into()), win_payout_eur: payout, runners,
+            distance_m: Some(1600), track_type: None, going: Some("Good".into()), win_payout_eur: payout, runners,
         };
         let races = vec![
             mk_race(1, Some(3.0), vec![mk_runner("A", 1, None, Some(3.0), false, Some(1)), mk_runner("B", 2, None, Some(2.0), false, Some(2)), mk_runner("C", 3, None, None, false, None)]),
@@ -1620,14 +1967,13 @@ mod tests {
         let races: Vec<_> = (0..6).map(|k| HistoricalRaceRecord {
             race_db_id: k, meeting_date: format!("2026-12-0{}", (k / 2) + 1), track_code: "IT1".into(), track_name: "Roma".into(),
             discipline: Discipline::Galoppo, is_foreign: false, race_number: ((k % 2) + 1) as u32, prize_eur: Some(8000.0),
-            distance_m: Some(1600), going: Some("Buono".into()), win_payout_eur: Some(2.2),
+            distance_m: Some(1600), track_type: None, going: Some("Buono".into()), win_payout_eur: Some(2.2),
             runners: vec![mk_runner("A", 1, Some(2.2), Some(2.2), false, Some(1)), mk_runner("B", 2, Some(1.55), Some(1.55), false, Some(2))],
         }).collect();
         let pit = vec![vec![[1.2; NN_INPUT_DIM], [-1.2; NN_INPUT_DIM]]; 6];
-        let cfg = WfoConfig { backtest_window_days: 3, prediction_window_days: 2, today_date: "2026-12-05".into(), model_kind: WfoModelKind::NeuralGpu, ..Default::default() };
-        let dummy = |_: &[Vec<[f32; NN_INPUT_DIM]>], _: &[Option<usize>], _: &[Vec<f32>], _: &[f32], _: Option<&NeuralWeights>, _: u32, _: f32, _: &dyn Fn(u32, u32) -> bool| (NeuralWeights::init_deterministic(), "dummy".into());
+        let cfg = WfoConfig { backtest_window_days: 3, prediction_window_days: 2, today_date: "2026-12-05".into(), model_kind: WfoModelKind::NeuralGpu, enable_skill_gate: false, ..Default::default() };
         let hooks = WfoControlHooks { wait_if_paused_or_stopped: &|_| true, on_progress: &|_, _, _| {} };
-        let (params, _, ok) = optimize_on_train(&[0, 1, 2, 3, 4, 5], &HashMap::new(), &HashMap::new(), None, &races, &pit, &cfg, None, &dummy, "test", 0, 10, 10, &hooks);
+        let (params, _, ok) = optimize_on_train(&[0, 1, 2, 3, 4, 5], &HashMap::new(), &HashMap::new(), None, (1.26, 1.24), &races, &pit, &cfg, None, &dummy_trainer, "test", 0, 10, 10, &hooks);
         assert!(ok);
         assert!(params.neural_weights.is_none() && params.neural_weights_trotto.is_none());
         assert!(params.segment_models.is_empty());
@@ -1645,13 +1991,13 @@ mod tests {
         let races: Vec<_> = (0..6).map(|d| HistoricalRaceRecord {
             race_db_id: d, meeting_date: format!("2026-12-0{}", d + 1), track_code: "IT1".into(), track_name: "Roma".into(),
             discipline: Discipline::Galoppo, is_foreign: false, race_number: 1, prize_eur: Some(8000.0),
-            distance_m: Some(1600), going: Some("Buono".into()), win_payout_eur: Some(2.2),
+            distance_m: Some(1600), track_type: None, going: Some("Buono".into()), win_payout_eur: Some(2.2),
             runners: vec![mk_runner("A", 1, Some(2.2), Some(2.2), false, Some(1)), mk_runner("B", 2, Some(1.55), Some(1.55), false, Some(2))],
         }).collect();
         let pit = vec![vec![[1.0; NN_INPUT_DIM], [-1.0; NN_INPUT_DIM]]; 6];
         let cache = precompute_cal_races(&[0, 1, 2, 3, 4, 5], &[1.0; 6], &races, &pit, &ModelParams::default(), true);
         let cfg = WfoConfig { max_market_weight: 0.60, ..Default::default() };
-        let cal = calibrate_temp_and_market_cached(&cache, ModelParams::default(), &cfg, None, true);
+        let (cal, _ll, _mkt_ll) = calibrate_temp_and_market_cached(&cache, ModelParams::default(), &cfg, None, true);
         assert!(cal.market_weight <= 0.60 + 1e-9);
     }
 
@@ -1661,7 +2007,7 @@ mod tests {
         let mk_r = |id: i64, tc: &str, foreign: bool, q1: f64, q2: f64| HistoricalRaceRecord {
             race_db_id: id, meeting_date: "2026-12-01".into(), track_code: tc.into(), track_name: tc.into(),
             discipline: Discipline::Galoppo, is_foreign: foreign, race_number: id as u32, prize_eur: Some(10000.0),
-            distance_m: Some(1600), going: None, win_payout_eur: Some(q1),
+            distance_m: Some(1600), track_type: None, going: None, win_payout_eur: Some(q1),
             runners: vec![mk_runner("A", 1, None, Some(q1), false, Some(1)), mk_runner("B", 2, None, Some(q2), false, Some(2))],
         };
         let mut t2 = Vec::new();
@@ -1680,14 +2026,13 @@ mod tests {
             race_db_id: d, meeting_date: (start + Duration::days(d)).format("%Y-%m-%d").to_string(),
             track_code: "FR1".into(), track_name: "Longchamp".into(), discipline: Discipline::Galoppo,
             is_foreign: true, race_number: 1, prize_eur: Some(12000.0), distance_m: Some(1600),
-            going: None, win_payout_eur: Some(2.2),
+            track_type: None, going: None, win_payout_eur: Some(2.2),
             runners: vec![mk_runner("A", 1, Some(2.2), Some(2.2), false, Some(1)), mk_runner("B", 2, Some(1.55), Some(1.55), false, Some(2))],
         }).collect();
         let pit = vec![vec![[1.2; NN_INPUT_DIM], [-1.2; NN_INPUT_DIM]]; 16];
-        let cfg = WfoConfig { backtest_window_days: 5, prediction_window_days: 4, today_date: "2026-12-16".into(), model_kind: WfoModelKind::LinearGrid, only_value_bets: false, ..Default::default() };
-        let dummy = |_: &[Vec<[f32; NN_INPUT_DIM]>], _: &[Option<usize>], _: &[Vec<f32>], _: &[f32], _: Option<&NeuralWeights>, _: u32, _: f32, _: &dyn Fn(u32, u32) -> bool| (NeuralWeights::init_deterministic(), "dummy".into());
+        let cfg = WfoConfig { backtest_window_days: 5, prediction_window_days: 4, today_date: "2026-12-16".into(), model_kind: WfoModelKind::LinearGrid, only_value_bets: false, enable_skill_gate: false, ..Default::default() };
         let hooks = WfoControlHooks { wait_if_paused_or_stopped: &|_| true, on_progress: &|_, _, _| {} };
-        let res = run_walk_forward(&races, &pit, &cfg, &dummy, &hooks).unwrap();
+        let res = run_walk_forward(&races, &pit, &cfg, &dummy_trainer, &hooks).unwrap();
         for f in &res.folds {
             assert_eq!(f.bet_details.len(), f.bets);
             assert!((f.bet_details.iter().map(|b| b.profit_eur).sum::<f64>() - f.profit_eur).abs() < 1e-9);
@@ -1709,7 +2054,7 @@ mod tests {
                         race_db_id: d * 10 + rno + if disc == Discipline::Trotto { 1000 } else { 0 },
                         meeting_date: ds.clone(), track_code: "FR1".into(), track_name: "Vincennes".into(),
                         discipline: disc, is_foreign: true, race_number: rno as u32 + 1,
-                        prize_eur: Some(10000.0), distance_m: Some(2100), going: None, win_payout_eur: Some(2.6),
+                        prize_eur: Some(10000.0), distance_m: Some(2100), track_type: None, going: None, win_payout_eur: Some(2.6),
                         runners: vec![mk_runner("A", 1, Some(2.6), Some(2.6), false, Some(1)), mk_runner("B", 2, Some(1.45), Some(1.45), false, Some(2))],
                     });
                     pit.push(vec![[1.1; NN_INPUT_DIM], [-1.1; NN_INPUT_DIM]]);
@@ -1717,15 +2062,16 @@ mod tests {
             }
         }
         let calls = std::cell::Cell::new(0usize);
-        let trainer = |_: &[Vec<[f32; NN_INPUT_DIM]>], _: &[Option<usize>], _: &[Vec<f32>], _: &[f32], init: Option<&NeuralWeights>, _: u32, _: f32, _: &dyn Fn(u32, u32) -> bool| {
+        let trainer = |_: &[Vec<[f32; NN_INPUT_DIM]>], _: &[Option<usize>], _: &[Vec<f32>], _: &[f32], _: Option<WfoValData<'_>>, init: Option<&NeuralWeights>, linear_only: bool, _: u32, _: f32, _: &dyn Fn(u32, u32) -> bool| {
             assert!(init.is_none(), "Nessun warm-start da modelli parent");
+            assert!(linear_only, "Sotto 40 gare fit deve selezionare Lin16");
             calls.set(calls.get() + 1);
-            (NeuralWeights::init_deterministic(), "mock-gpu".into())
+            (NeuralWeights::init_linear_only(), "mock-gpu".into())
         };
         let idxs: Vec<usize> = (0..races.len()).collect();
-        let cfg = WfoConfig { model_kind: WfoModelKind::NeuralGpu, nn_epochs: 10, ..Default::default() };
+        let cfg = WfoConfig { model_kind: WfoModelKind::NeuralGpu, nn_epochs: 10, enable_skill_gate: false, ..Default::default() };
         let hooks = WfoControlHooks { wait_if_paused_or_stopped: &|_| true, on_progress: &|_, _, _| {} };
-        let (params, _, ok) = optimize_on_train(&idxs, &HashMap::new(), &HashMap::new(), None, &races, &pit, &cfg, None, &trainer, "test", 0, 20, 20, &hooks);
+        let (params, _, ok) = optimize_on_train(&idxs, &HashMap::new(), &HashMap::new(), None, (1.26, 1.24), &races, &pit, &cfg, None, &trainer, "test", 0, 20, 20, &hooks);
         assert!(ok);
         assert_eq!(calls.get(), 2, "Deve addestrare un modello per FRANCIA|G|FR1 e uno per FRANCIA|T|FR1");
         assert!(params.neural_weights.is_none() && params.neural_weights_trotto.is_none());
@@ -1750,7 +2096,7 @@ mod tests {
                 races.push(HistoricalRaceRecord {
                     race_db_id: id, meeting_date: ds.clone(), track_code: "FRV".into(), track_name: "Longchamp".into(),
                     discipline: Discipline::Galoppo, is_foreign: true, race_number: rno, prize_eur: Some(12000.0),
-                    distance_m: Some(1600), going: Some("Good".into()), win_payout_eur: Some(2.5),
+                    distance_m: Some(1600), track_type: None, going: Some("Good".into()), win_payout_eur: Some(2.5),
                     runners: vec![mk_runner("A", 1, Some(2.5), Some(2.5), false, Some(1)), mk_runner("B", 2, Some(1.5), Some(1.5), false, Some(2))],
                 });
                 pit.push(vec![[1.0; NN_INPUT_DIM], [-1.0; NN_INPUT_DIM]]);
@@ -1759,7 +2105,7 @@ mod tests {
                 races.push(HistoricalRaceRecord {
                     race_db_id: id, meeting_date: ds.clone(), track_code: "IT1".into(), track_name: "Milano".into(),
                     discipline: Discipline::Trotto, is_foreign: false, race_number: rno, prize_eur: Some(9000.0),
-                    distance_m: Some(1600), going: None, win_payout_eur: Some(2.4),
+                    distance_m: Some(1600), track_type: None, going: None, win_payout_eur: Some(2.4),
                     runners: vec![mk_runner("C", 1, Some(2.4), Some(2.4), false, Some(1)), mk_runner("D", 2, Some(1.55), Some(1.55), false, Some(2))],
                 });
                 pit.push(vec![[0.9; NN_INPUT_DIM], [-0.9; NN_INPUT_DIM]]);
@@ -1769,7 +2115,7 @@ mod tests {
                 races.push(HistoricalRaceRecord {
                     race_db_id: id, meeting_date: ds.clone(), track_code: "GB1".into(), track_name: "Tiny".into(),
                     discipline: Discipline::Galoppo, is_foreign: true, race_number: 9, prize_eur: Some(5000.0),
-                    distance_m: Some(1400), going: None, win_payout_eur: Some(2.4),
+                    distance_m: Some(1400), track_type: None, going: None, win_payout_eur: Some(2.4),
                     runners: vec![mk_runner("E", 1, Some(2.4), Some(2.4), false, Some(1)), mk_runner("F", 2, Some(1.55), Some(1.55), false, Some(2))],
                 });
                 pit.push(vec![[0.8; NN_INPUT_DIM], [-0.8; NN_INPUT_DIM]]);
@@ -1783,9 +2129,10 @@ mod tests {
             model_kind: WfoModelKind::NeuralGpu,
             nn_epochs: 10,
             max_bets_per_race: 2,
+            enable_skill_gate: false,
             ..Default::default()
         };
-        let trainer = |_: &[Vec<[f32; NN_INPUT_DIM]>], _: &[Option<usize>], _: &[Vec<f32>], _: &[f32], init: Option<&NeuralWeights>, _: u32, _: f32, _: &dyn Fn(u32, u32) -> bool| {
+        let trainer = |_: &[Vec<[f32; NN_INPUT_DIM]>], _: &[Option<usize>], _: &[Vec<f32>], _: &[f32], _: Option<WfoValData<'_>>, init: Option<&NeuralWeights>, _: bool, _: u32, _: f32, _: &dyn Fn(u32, u32) -> bool| {
             assert!(init.is_none());
             (NeuralWeights::init_deterministic(), "mock-gpu".into())
         };
@@ -1819,7 +2166,7 @@ mod tests {
             races.push(HistoricalRaceRecord {
                 race_db_id: d, meeting_date: ds, track_code: "FRV".into(), track_name: "Vincennes".into(),
                 discipline: Discipline::Trotto, is_foreign: true, race_number: 1, prize_eur: Some(12000.0),
-                distance_m: Some(2100), going: None, win_payout_eur: Some(3.2),
+                distance_m: Some(2100), track_type: None, going: None, win_payout_eur: Some(3.2),
                 runners: vec![
                     mk_runner("A", 1, Some(3.2), Some(3.2), false, Some(1)),
                     mk_runner("B", 2, Some(3.2), Some(3.2), false, Some(2)),
@@ -1841,6 +2188,7 @@ mod tests {
             model_kind: WfoModelKind::LinearGrid,
             max_bets_per_race: 3,
             only_value_bets: true,
+            enable_skill_gate: false,
             ..Default::default()
         };
         let p = ModelParams {
@@ -1854,9 +2202,8 @@ mod tests {
         };
         let sel = select_bets_for_race(&[0.36, 0.35, 0.15, 0.14], &[Some(3.2); 4], 25.0, &p, true);
         assert_eq!(sel.len(), 2, "Deve consentire entrambe le selezioni positive sulla stessa corsa");
-        let dummy = |_: &[Vec<[f32; NN_INPUT_DIM]>], _: &[Option<usize>], _: &[Vec<f32>], _: &[f32], _: Option<&NeuralWeights>, _: u32, _: f32, _: &dyn Fn(u32, u32) -> bool| (NeuralWeights::init_deterministic(), "dummy".into());
         let hooks = WfoControlHooks { wait_if_paused_or_stopped: &|_| true, on_progress: &|_, _, _| {} };
-        let res = run_walk_forward(&races, &pit, &cfg, &dummy, &hooks).unwrap();
+        let res = run_walk_forward(&races, &pit, &cfg, &dummy_trainer, &hooks).unwrap();
         assert!(!res.folds.is_empty());
         assert!(res.folds[0].equity_shape_score.is_finite());
         assert!(res.folds[0].equity_shape_score >= -1.0 && res.folds[0].equity_shape_score <= 1.0);
@@ -1877,7 +2224,7 @@ mod tests {
                     races.push(HistoricalRaceRecord {
                         race_db_id: id, meeting_date: ds.clone(), track_code: tc.into(), track_name: tn.into(),
                         discipline: Discipline::Trotto, is_foreign: true, race_number: rno,
-                        prize_eur: Some(12000.0), distance_m: Some(2100), going: None, win_payout_eur: Some(win_odds),
+                        prize_eur: Some(12000.0), distance_m: Some(2100), track_type: None, going: None, win_payout_eur: Some(win_odds),
                         runners: vec![
                             mk_runner("A", 1, Some(win_odds), Some(win_odds), false, Some(1)),
                             mk_runner("B", 2, Some(1.45), Some(1.45), false, Some(2)),
@@ -1889,7 +2236,7 @@ mod tests {
             }
         }
         let seq = std::cell::Cell::new(0u32);
-        let trainer = |xs: &[Vec<[f32; NN_INPUT_DIM]>], _: &[Option<usize>], _: &[Vec<f32>], _: &[f32], init: Option<&NeuralWeights>, _: u32, _: f32, _: &dyn Fn(u32, u32) -> bool| {
+        let trainer = |xs: &[Vec<[f32; NN_INPUT_DIM]>], _: &[Option<usize>], _: &[Vec<f32>], _: &[f32], _: Option<WfoValData<'_>>, init: Option<&NeuralWeights>, _: bool, _: u32, _: f32, _: &dyn Fn(u32, u32) -> bool| {
             assert!(init.is_none(), "Ogni ippodromo deve essere addestrato senza warm-start da parent");
             let n = seq.get() + 1;
             seq.set(n);
@@ -1907,6 +2254,7 @@ mod tests {
             model_kind: WfoModelKind::NeuralGpu,
             nn_epochs: 20,
             only_value_bets: false,
+            enable_skill_gate: false,
             ..Default::default()
         };
         let hooks = WfoControlHooks { wait_if_paused_or_stopped: &|_| true, on_progress: &|_, _, _| {} };
@@ -1923,11 +2271,11 @@ mod tests {
         let m0_fr3 = f0.params.track_models.get(&k_fr3).expect("FR3 fold 0");
         let m1_fr2 = f1.params.track_models.get(&k_fr2).expect("FR2 fold 1");
         assert!(m0_fr2.has_neural && m0_fr3.has_neural && m1_fr2.has_neural);
-        assert_eq!(m0_fr2.model_label, "SA12 Ippodromo");
+        assert_eq!(m0_fr2.model_label, "Lin16 Ippodromo");
         assert_ne!(m0_fr2.weight_hash, m0_fr3.weight_hash, "Ippodromi diversi devono avere pesi diversi");
         assert_ne!(m0_fr2.weight_hash, m1_fr2.weight_hash, "Fold diversi devono avere pesi diversi");
         assert!(m0_fr2.neural_weights.is_none(), "I fold storici devono alleggerire i vettori pesi track");
-        assert_eq!(m0_fr2.skip_weights.len(), NN_INPUT_DIM, "I 12 pesi skip compatti devono restare disponibili nei fold storici");
+        assert_eq!(m0_fr2.skip_weights.len(), NN_INPUT_DIM, "I 16 pesi skip compatti devono restare disponibili nei fold storici");
         assert_ne!(m0_fr2.skip_weights, m0_fr3.skip_weights, "I pesi skip tra ippodromi devono essere diversi");
         assert_ne!(m0_fr2.skip_weights, m1_fr2.skip_weights, "I pesi skip tra fold devono essere diversi");
         assert!(res.recommended_today_params.track_models.get(&k_fr2).unwrap().neural_weights.is_some(), "Il modello live deve conservare tutti i pesi track");
@@ -1938,7 +2286,188 @@ mod tests {
         assert_eq!(fr_seg.tracks.iter().map(|t| t.bets).sum::<usize>(), fr_seg.bets);
         assert!((fr_seg.tracks.iter().map(|t| t.profit_eur).sum::<f64>() - fr_seg.profit_eur).abs() < 1e-9);
         assert!((fr_seg.tracks.iter().map(|t| t.expected_profit_eur).sum::<f64>() - fr_seg.expected_profit_eur).abs() < 1e-9);
-        assert!(f0.bet_details.iter().all(|b| b.model_used == "SA12 Ippodromo"));
+        assert!(f0.bet_details.iter().all(|b| b.model_used == "Lin16 Ippodromo"));
         assert_eq!(res.track_raws.values().map(|t| t.bet_outcomes.len()).sum::<usize>(), res.bet_outcomes.len());
+    }
+
+    /// Verifica che il Skill Gate metta in astensione (0 puntate) un ippodromo con calibrazione negativa.
+    #[test]
+    fn test_wfo_skill_gate_abstains_on_negative_cal() {
+        let mut races = Vec::new();
+        let mut pit = Vec::new();
+        let start = NaiveDate::from_ymd_opt(2026, 11, 1).unwrap();
+        for d in 0..24 {
+            let ds = (start + Duration::days(d)).format("%Y-%m-%d").to_string();
+            // Outsider vince sempre ma il modello favorisce il perdente -> calibrazione pessima
+            races.push(HistoricalRaceRecord {
+                race_db_id: d, meeting_date: ds, track_code: "IT1".into(), track_name: "Roma".into(),
+                discipline: Discipline::Galoppo, is_foreign: false, race_number: 1, prize_eur: Some(8000.0),
+                distance_m: Some(1600), track_type: None, going: None, win_payout_eur: Some(1.4),
+                runners: vec![mk_runner("A", 1, Some(3.5), Some(3.5), false, Some(2)), mk_runner("B", 2, Some(1.4), Some(1.4), false, Some(1))],
+            });
+            pit.push(vec![[1.5; NN_INPUT_DIM], [-1.5; NN_INPUT_DIM]]);
+        }
+        let cfg = WfoConfig {
+            backtest_window_days: 18,
+            prediction_window_days: 6,
+            today_date: "2026-11-24".into(),
+            model_kind: WfoModelKind::LinearGrid,
+            enable_skill_gate: true,
+            ..Default::default()
+        };
+        let hooks = WfoControlHooks { wait_if_paused_or_stopped: &|_| true, on_progress: &|_, _, _| {} };
+        let res = run_walk_forward(&races, &pit, &cfg, &dummy_trainer, &hooks).unwrap();
+        let f0 = &res.folds[0];
+        let it1 = f0.params.track_models.get(&track_segment_key("ITALIA", Discipline::Galoppo, "IT1")).unwrap();
+        assert!(!it1.skill_passed);
+        assert_eq!(it1.model_label, "Astensione (Skill)");
+        assert_eq!(f0.bets, 0, "Un ippodromo che fallisce il Skill Gate non deve emettere puntate");
+    }
+
+    /// Verifica che la Blacklist OOS causale blocchi un ippodromo solo nei fold successivi a perdite `< -15%`.
+    #[test]
+    fn test_wfo_causal_blacklist_blocks_only_future_folds() {
+        let mut races = Vec::new();
+        let mut pit = Vec::new();
+        let start = NaiveDate::from_ymd_opt(2026, 11, 1).unwrap();
+        let mut id = 1i64;
+        for d in 0..30 {
+            let ds = (start + Duration::days(d)).format("%Y-%m-%d").to_string();
+            for rno in 1..=2 {
+                // Nei fold di test (d >= 10), A perde sempre -> ROI -100% sul fold 0, blacklist nel fold 2+
+                let a_pos = if d < 10 { 1 } else { 2 };
+                let b_pos = if d < 10 { 2 } else { 1 };
+                races.push(HistoricalRaceRecord {
+                    race_db_id: id, meeting_date: ds.clone(), track_code: "IT1".into(), track_name: "Roma".into(),
+                    discipline: Discipline::Galoppo, is_foreign: false, race_number: rno, prize_eur: Some(8000.0),
+                    distance_m: Some(1600), track_type: None, going: None, win_payout_eur: Some(2.4),
+                    runners: vec![mk_runner("A", 1, Some(2.4), Some(2.4), false, Some(a_pos)), mk_runner("B", 2, Some(1.5), Some(1.5), false, Some(b_pos))],
+                });
+                pit.push(vec![[1.2; NN_INPUT_DIM], [-1.2; NN_INPUT_DIM]]);
+                id += 1;
+            }
+        }
+        let cfg = WfoConfig {
+            backtest_window_days: 10,
+            prediction_window_days: 6,
+            today_date: "2026-11-30".into(),
+            model_kind: WfoModelKind::LinearGrid,
+            only_value_bets: false,
+            enable_skill_gate: false,
+            enable_causal_blacklist: true,
+            ..Default::default()
+        };
+        let hooks = WfoControlHooks { wait_if_paused_or_stopped: &|_| true, on_progress: &|_, _, _| {} };
+        let res = run_walk_forward(&races, &pit, &cfg, &dummy_trainer, &hooks).unwrap();
+        assert!(res.folds[0].bets >= 10, "Fold #1 non deve ancora essere bloccato dalla blacklist");
+        assert!(res.folds[0].profit_eur < 0.0);
+        assert_eq!(res.folds[1].bets, 0, "Fold #2 deve essere bloccato da Blacklist OOS dopo Fold #1");
+        let it1_f1 = res.folds[1].params.track_models.get(&track_segment_key("ITALIA", Discipline::Galoppo, "IT1")).unwrap();
+        assert!(!it1_f1.skill_passed && it1_f1.model_label == "Blacklist OOS");
+    }
+
+    /// Verifica Fractional Kelly, mercato Piazzato e popolamento dei 10 decili `calibration_bins`.
+    #[test]
+    fn test_wfo_fractional_kelly_and_place_market_and_calibration_bins() {
+        let mut races = Vec::new();
+        let mut pit = Vec::new();
+        let start = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        for d in 0..16 {
+            let ds = (start + Duration::days(d)).format("%Y-%m-%d").to_string();
+            let mut r1 = mk_runner("A", 1, Some(3.0), Some(3.0), false, Some(2));
+            r1.actual_place_payout_eur = Some(1.65);
+            races.push(HistoricalRaceRecord {
+                race_db_id: d, meeting_date: ds, track_code: "FRV".into(), track_name: "Vincennes".into(),
+                discipline: Discipline::Trotto, is_foreign: true, race_number: 1, prize_eur: Some(10000.0),
+                distance_m: Some(2100), track_type: None, going: None, win_payout_eur: Some(2.5),
+                runners: vec![
+                    r1,
+                    mk_runner("B", 2, Some(2.5), Some(2.5), false, Some(1)),
+                    mk_runner("C", 3, Some(4.5), Some(4.5), false, Some(3)),
+                    mk_runner("D", 4, Some(8.0), Some(8.0), false, Some(4)),
+                ],
+            });
+            pit.push(vec![[1.3; NN_INPUT_DIM], [0.8; NN_INPUT_DIM], [-0.5; NN_INPUT_DIM], [-1.2; NN_INPUT_DIM]]);
+        }
+        let cfg = WfoConfig {
+            backtest_window_days: 6,
+            prediction_window_days: 5,
+            today_date: "2026-12-16".into(),
+            model_kind: WfoModelKind::LinearGrid,
+            bet_market: BetMarketKind::Place,
+            staking_mode: StakingMode::FractionalKelly,
+            kelly_fraction: 0.15,
+            only_value_bets: false,
+            enable_skill_gate: false,
+            ..Default::default()
+        };
+        let hooks = WfoControlHooks { wait_if_paused_or_stopped: &|_| true, on_progress: &|_, _, _| {} };
+        let res = run_walk_forward(&races, &pit, &cfg, &dummy_trainer, &hooks).unwrap();
+        assert_eq!(res.calibration_bins.len(), 10);
+        assert!(res.calibration_bins.iter().map(|b| b.count).sum::<usize>() > 0);
+        let sum_stake_folds: f64 = res.folds.iter().map(|f| f.stake_total_eur).sum();
+        let sum_stake_bets: f64 = res.bet_outcomes.iter().map(|b| b.4).sum();
+        assert!((sum_stake_folds - sum_stake_bets).abs() < 1e-9);
+        assert!(res.folds.iter().flat_map(|f| &f.bet_details).all(|b| b.bet_market == BetMarketKind::Place));
+    }
+
+    /// Verifica che `min_fit_races = 40` escluda dall'addestramento gli ippodromi sotto soglia.
+    #[test]
+    fn test_wfo_min_fit_races_filters_small_tracks() {
+        let races: Vec<_> = (0..20).map(|k| HistoricalRaceRecord {
+            race_db_id: k, meeting_date: format!("2026-12-{:02}", (k % 20) + 1), track_code: "IT1".into(),
+            track_name: "Roma".into(), discipline: Discipline::Galoppo, is_foreign: false,
+            race_number: 1, prize_eur: Some(8000.0), distance_m: Some(1600), track_type: None, going: None,
+            win_payout_eur: Some(2.4),
+            runners: vec![mk_runner("A", 1, Some(2.4), Some(2.4), false, Some(1)), mk_runner("B", 2, Some(1.5), Some(1.5), false, Some(2))],
+        }).collect();
+        let pit = vec![vec![[1.1; NN_INPUT_DIM], [-1.1; NN_INPUT_DIM]]; 20];
+        let idxs: Vec<usize> = (0..20).collect();
+        let cfg = WfoConfig { model_kind: WfoModelKind::LinearGrid, min_fit_races: 40, enable_skill_gate: false, ..Default::default() };
+        let hooks = WfoControlHooks { wait_if_paused_or_stopped: &|_| true, on_progress: &|_, _, _| {} };
+        let (params, _, ok) = optimize_on_train(&idxs, &HashMap::new(), &HashMap::new(), None, (1.26, 1.24), &races, &pit, &cfg, None, &dummy_trainer, "test", 0, 10, 10, &hooks);
+        assert!(ok);
+        assert!(params.track_models.is_empty(), "Con 20 gare (< 40) nessun ippodromo deve essere addestrato");
+    }
+
+    /// Verifica che `select_bets_for_race` applichi i tetti superiori `max_prob` e `max_edge_pct`.
+    #[test]
+    fn test_wfo_max_prob_and_max_edge_caps() {
+        let p = ModelParams {
+            min_edge_pct: 5.0,
+            max_edge_pct: 40.0,
+            min_prob: 0.10,
+            max_prob: 0.45,
+            min_odds: 1.5,
+            max_odds: 10.0,
+            max_race_aggio_pct: 50.0,
+            max_bets_per_race: 3,
+            ..Default::default()
+        };
+        // #0 prob 0.55 (> max_prob), #1 edge +60% (> max_edge_pct), #2 prob 0.30 & q=4.0 -> edge +20% OK
+        let sel = select_bets_for_race(&[0.55, 0.20, 0.30], &[Some(2.2), Some(8.0), Some(4.0)], 15.0, &p, true);
+        assert_eq!(sel, vec![2]);
+    }
+
+    /// Verifica la stima causale `t-2` dell'aggio Place e il rispetto di `slots >= 2`.
+    #[test]
+    fn test_wfo_place_t2_vig_and_native_place_calibration() {
+        let mut t2 = Vec::new();
+        for i in 0..20 {
+            let mut r1 = mk_runner("A", 1, Some(2.4), Some(2.4), false, Some(1));
+            r1.actual_place_payout_eur = Some(1.35);
+            let mut r2 = mk_runner("B", 2, Some(3.5), Some(3.5), false, Some(2));
+            r2.actual_place_payout_eur = Some(1.65);
+            t2.push(HistoricalRaceRecord {
+                race_db_id: i, meeting_date: "2026-11-01".into(), track_code: "IT1".into(), track_name: "Roma".into(),
+                discipline: Discipline::Galoppo, is_foreign: false, race_number: i as u32 + 1,
+                prize_eur: Some(8000.0), distance_m: Some(1600), track_type: None, going: None, win_payout_eur: Some(2.4),
+                runners: vec![r1, r2, mk_runner("C", 3, Some(4.5), Some(4.5), false, Some(3)), mk_runner("D", 4, Some(8.0), Some(8.0), false, Some(4))],
+            });
+        }
+        let idxs: Vec<usize> = (0..t2.len()).collect();
+        let (v2, v3) = compute_t2_place_vig(&idxs, &t2, true);
+        assert!((1.10..=1.50).contains(&v2), "v2 empirico atteso in [1.10, 1.50], ottenuto {v2}");
+        assert!((v3 - 1.24).abs() < 1e-9, "senza corse 8+ deve usare il default 1.24");
     }
 }

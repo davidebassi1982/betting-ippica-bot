@@ -521,7 +521,7 @@ impl eframe::App for IppicaGuiApp {
                 let filtered = self.apply_filters(src);
                 let (mut country, mut disc, mut search) = (self.selected_country.clone(), self.discipline, self.search.clone());
                 let (clicked, autobet_req, save_real) = tab_races::render_races_tab(
-                    ui, &filtered, &countries, &self.active_params, &mut self.wfo_config.stake_eur,
+                    ui, &filtered, &countries, &mut self.active_params, &mut self.wfo_config.stake_eur,
                     &mut self.real_drafts, &self.real_bets.records, self.busy,
                     &mut country, &mut disc, &mut search,
                     &mut self.only_recommended_bets, &mut self.show_selected_date_all,
@@ -639,6 +639,7 @@ impl eframe::App for IppicaGuiApp {
                                             odds_played: sel.expected_odds.unwrap_or(2.0).max(1.01),
                                             stake_eur: req.stake_eur.max(1.0),
                                             notes: "Inserita da SNAI autobet".into(),
+                                            bet_market: sel.bet_market,
                                         })
                                     })
                                     .collect();

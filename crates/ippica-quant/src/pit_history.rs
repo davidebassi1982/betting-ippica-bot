@@ -1,6 +1,7 @@
-//! Costruttore cronologico Point-In-Time (PIT) delle 12 feature validate:
+//! Costruttore cronologico Point-In-Time (PIT) delle 16 feature validate:
 //! `[speed_z, weight_field, weight_hist_delta, going_score, form_z, class_rating_z,
-//!   connections_z, aptitude_z, layoff_score, momentum_z, jockey_switch_z, profile_signal_z]`
+//!   connections_z, aptitude_z, layoff_score, momentum_z, jockey_switch_z, profile_signal_z,
+//!   market_move, dist_going_delta_z, combo_synergy_z, track_gate_bias_z]`
 //! senza alcun data leakage.
 
 use chrono::NaiveDate;
@@ -21,6 +22,8 @@ struct RunningStats {
     recent_weights: Vec<f64>,
     recent_scores: Vec<f64>,
     recent_log_prizes: Vec<f64>,
+    recent_dists: Vec<f64>,
+    recent_goings: Vec<f64>,
     runs: u32,
     wins: u32,
     rp_count: u32,
@@ -45,6 +48,22 @@ impl RunningStats {
         self.recent_weights.push(weight_kg);
         if self.recent_weights.len() > HIST_LEN {
             self.recent_weights.remove(0);
+        }
+    }
+
+    /// Registra la distanza corsa in metri per il calcolo dello scarto di distanza.
+    fn push_dist(&mut self, dist_m: f64) {
+        self.recent_dists.push(dist_m);
+        if self.recent_dists.len() > HIST_LEN {
+            self.recent_dists.remove(0);
+        }
+    }
+
+    /// Registra il punteggio terreno/superficie per il calcolo dello scarto di superficie.
+    fn push_going(&mut self, going_score: f64) {
+        self.recent_goings.push(going_score);
+        if self.recent_goings.len() > HIST_LEN {
+            self.recent_goings.remove(0);
         }
     }
 
@@ -147,6 +166,33 @@ impl RunningStats {
         let rev: Vec<f64> = self.recent_log_prizes.iter().copied().rev().collect();
         Some(weighted_decay_avg(&rev, DECAY))
     }
+
+    /// Media esponenziale delle ultime distanze disputate in metri.
+    fn avg_dist(&self) -> Option<f64> {
+        if self.recent_dists.is_empty() {
+            return None;
+        }
+        let rev: Vec<f64> = self.recent_dists.iter().copied().rev().collect();
+        Some(weighted_decay_avg(&rev, DECAY))
+    }
+
+    /// Media esponenziale degli ultimi punteggi terreno/superficie disputati.
+    fn avg_going(&self) -> Option<f64> {
+        if self.recent_goings.is_empty() {
+            return None;
+        }
+        let rev: Vec<f64> = self.recent_goings.iter().copied().rev().collect();
+        Some(weighted_decay_avg(&rev, DECAY))
+    }
+}
+
+/// Raggruppa numero di partenza o steccato in 3 fasce (`0`: interno `1..=4`, `1`: centrale `5..=8`, `2`: esterno `9+`).
+fn gate_bucket(num: u32) -> u8 {
+    match num {
+        1..=4 => 0,
+        5..=8 => 1,
+        _ => 2,
+    }
 }
 
 /// Statistiche cumulative Point-In-Time per driver/fantino e allenatore.
@@ -198,13 +244,16 @@ fn parse_short_form(code: &str) -> f64 {
     s / w
 }
 
-/// Calcola la matrice PIT 12D strettamente pre-giorno per ogni partente di ogni corsa.
-/// Nessuna corsa del giorno `d` vede esiti, rating, driver precedenti o rotture del giorno `>= d`.
+/// Calcola la matrice PIT 16D strettamente pre-giorno per ogni partente di ogni corsa.
+/// Nessuna corsa del giorno `d` vede esiti, rating, driver precedenti, coppie o bias del giorno `>= d`.
 pub fn build_pit_feature_matrix(races: &[HistoricalRaceRecord]) -> Vec<Vec<[f64; NN_INPUT_DIM]>> {
     let mut out = vec![Vec::new(); races.len()];
     let mut horses: HashMap<String, RunningStats> = HashMap::new();
     let mut drivers: HashMap<String, PersonStats> = HashMap::new();
     let mut trainers: HashMap<String, PersonStats> = HashMap::new();
+    let mut combos: HashMap<(String, String), PersonStats> = HashMap::new();
+    let mut track_gates: HashMap<(String, Discipline, u8), (u32, u32)> = HashMap::new();
+    let mut track_totals: HashMap<(String, Discipline), (u32, u32)> = HashMap::new();
 
     let mut i = 0;
     while i < races.len() {
@@ -241,8 +290,20 @@ pub fn build_pit_feature_matrix(races: &[HistoricalRaceRecord]) -> Vec<Vec<[f64;
                 .filter_map(|&idx| race.runners[idx].entry_distance_m.or(race.distance_m))
                 .min()
                 .unwrap_or(1600);
-            let going_score = encode_going_score(race.going.as_deref(), None);
+            let going_score = encode_going_score(race.going.as_deref(), race.track_type.as_deref());
             let today_log_prize = race.prize_eur.filter(|&v| v > 0.0).map(|v| (1.0 + v).ln());
+            let tc_upper = race.track_code.trim().to_ascii_uppercase();
+            let trk_tot = track_totals.get(&(tc_upper.clone(), race.discipline)).copied().unwrap_or((0, 0));
+            let gate_cov_ok = {
+                let g_cnt = active_idx
+                    .iter()
+                    .filter(|&&idx| match race.discipline {
+                        Discipline::Trotto => race.runners[idx].saddle_number.is_some(),
+                        Discipline::Galoppo => race.runners[idx].draw_stall.is_some(),
+                    })
+                    .count();
+                g_cnt as f64 / active_count as f64 >= 0.90
+            };
 
             let pit_ratings: Vec<Option<f64>> = active_idx
                 .iter()
@@ -299,6 +360,8 @@ pub fn build_pit_feature_matrix(races: &[HistoricalRaceRecord]) -> Vec<Vec<[f64;
                 (Vec::with_capacity(m), Vec::with_capacity(m), Vec::with_capacity(m), Vec::with_capacity(m), Vec::with_capacity(m));
             let (mut f_wf, mut f_whd, mut f_layoff, mut f_mom, mut f_jsw, mut f_prof) =
                 (Vec::with_capacity(m), Vec::with_capacity(m), Vec::with_capacity(m), Vec::with_capacity(m), Vec::with_capacity(m), Vec::with_capacity(m));
+            let (mut f_mkt_mv, mut f_dist_d, mut f_combo, mut f_trk_bias) =
+                (Vec::with_capacity(m), Vec::with_capacity(m), Vec::with_capacity(m), Vec::with_capacity(m));
 
             for (pos, &idx) in active_idx.iter().enumerate() {
                 let r = &race.runners[idx];
@@ -416,6 +479,57 @@ pub fn build_pit_feature_matrix(races: &[HistoricalRaceRecord]) -> Vec<Vec<[f64;
                     }
                 };
                 f_prof.push(prof);
+
+                // Feature 12: movimento quota (steam/drift pre-gara)
+                let mkt_mv = match (r.odds_opening, r.odds_pre_race) {
+                    (Some(oo), Some(op)) if oo > 1.0 && op > 1.0 => (oo / op).ln().clamp(-2.0, 2.0),
+                    _ => 0.0,
+                };
+                f_mkt_mv.push(mkt_mv);
+
+                // Feature 13: scarto distanza e terreno rispetto alla media storica del cavallo
+                let cur_dist = r.entry_distance_m.or(race.distance_m).map(|d| d as f64);
+                let dist_pen = match (cur_dist, hs.and_then(|s| s.avg_dist())) {
+                    (Some(cd), Some(ad)) => (-(cd - ad).abs() / 400.0).clamp(-2.5, 0.0),
+                    _ => 0.0,
+                };
+                let going_pen = hs
+                    .and_then(|s| s.avg_going())
+                    .map(|ag| -0.30 * (going_score - ag).abs())
+                    .unwrap_or(0.0);
+                f_dist_d.push(dist_pen + going_pen);
+
+                // Feature 14: sinergia storica coppia (driver/fantino, allenatore)
+                let combo_rate = match (r.driver_jockey_key.as_deref(), r.trainer_key.as_deref()) {
+                    (Some(dk), Some(tk)) => combos
+                        .get(&(dk.to_string(), tk.to_string()))
+                        .map(PersonStats::quality_rate)
+                        .unwrap_or(0.19),
+                    _ => 0.19,
+                };
+                f_combo.push(combo_rate);
+
+                // Feature 15: bias corda/steccato appreso per singolo ippodromo (min 10 partenti storici, cov >= 90%)
+                let tb = if trk_tot.0 >= 10 && gate_cov_ok {
+                    let base_wr = smoothed_rate(trk_tot.1 as f64, trk_tot.0 as f64, 0.11, 10.0);
+                    let g_opt = match race.discipline {
+                        Discipline::Trotto => r.saddle_number,
+                        Discipline::Galoppo => r.draw_stall,
+                    };
+                    match g_opt {
+                        Some(gn) => {
+                            let (br, bw) = track_gates
+                                .get(&(tc_upper.clone(), race.discipline, gate_bucket(gn)))
+                                .copied()
+                                .unwrap_or((0, 0));
+                            smoothed_rate(bw as f64, br as f64, base_wr, 10.0) - base_wr
+                        }
+                        None => 0.0,
+                    }
+                } else {
+                    0.0
+                };
+                f_trk_bias.push(tb);
             }
 
             let zs = z_scores(&f_speed);
@@ -426,6 +540,9 @@ pub fn build_pit_feature_matrix(races: &[HistoricalRaceRecord]) -> Vec<Vec<[f64;
             let zm = z_scores(&f_mom);
             let zj = z_scores(&f_jsw);
             let zp = z_scores(&f_prof);
+            let zdd = z_scores(&f_dist_d);
+            let zcb = z_scores(&f_combo);
+            let ztb = z_scores(&f_trk_bias);
 
             let mut row = vec![[0.0_f64; NN_INPUT_DIM]; n];
             for (pos, &idx) in active_idx.iter().enumerate() {
@@ -433,14 +550,17 @@ pub fn build_pit_feature_matrix(races: &[HistoricalRaceRecord]) -> Vec<Vec<[f64;
                     zs[pos], f_wf[pos], f_whd[pos], going_score,
                     zf[pos], zcl[pos], zco[pos], za[pos],
                     f_layoff[pos], zm[pos], zj[pos], zp[pos],
+                    f_mkt_mv[pos], zdd[pos], zcb[pos], ztb[pos],
                 ];
             }
             out[race_idx] = row;
         }
 
-        // 2) Aggiornamento stato a fine giornata con esiti, velocità, pesi, rating, driver, finimenti e rotture
+        // 2) Aggiornamento stato a fine giornata con esiti, velocità, pesi, distanze, terreni, coppie e bias ippodromo
         for race in &races[day_start..day_end] {
             let track_low = race.track_name.to_ascii_lowercase();
+            let tc_upper = race.track_code.trim().to_ascii_uppercase();
+            let going_sc = encode_going_score(race.going.as_deref(), race.track_type.as_deref());
             let starters = race.runners.iter().filter(|r| !r.is_scratched).count();
             match race.discipline {
                 Discipline::Trotto => {
@@ -448,10 +568,15 @@ pub fn build_pit_feature_matrix(races: &[HistoricalRaceRecord]) -> Vec<Vec<[f64;
                         if r.is_scratched {
                             continue;
                         }
+                        let won = r.actual_finish_pos == Some(1);
                         let hs = horses.entry(r.horse_id.clone()).or_default();
                         if let Some(km_sec) = r.actual_time_or_margin.as_deref().and_then(parse_trotto_km_time_sec) {
                             hs.push_speed(1000.0 / km_sec);
                         }
+                        if let Some(d) = r.entry_distance_m.or(race.distance_m) {
+                            hs.push_dist(d as f64);
+                        }
+                        hs.push_going(going_sc);
                         hs.push_outcome(
                             &track_low, day_date, r.actual_finish_pos, starters, race.prize_eur,
                             r.driver_jockey_key.as_deref(), r.equipment.as_deref(), r.rating_current,
@@ -461,6 +586,17 @@ pub fn build_pit_feature_matrix(races: &[HistoricalRaceRecord]) -> Vec<Vec<[f64;
                         }
                         if let Some(ref k) = r.trainer_key {
                             trainers.entry(k.clone()).or_default().record(r.actual_finish_pos);
+                        }
+                        if let (Some(ref dk), Some(ref tk)) = (&r.driver_jockey_key, &r.trainer_key) {
+                            combos.entry((dk.clone(), tk.clone())).or_default().record(r.actual_finish_pos);
+                        }
+                        let tt = track_totals.entry((tc_upper.clone(), race.discipline)).or_insert((0, 0));
+                        tt.0 += 1;
+                        if won { tt.1 += 1; }
+                        if let Some(sn) = r.saddle_number {
+                            let tg = track_gates.entry((tc_upper.clone(), race.discipline, gate_bucket(sn))).or_insert((0, 0));
+                            tg.0 += 1;
+                            if won { tg.1 += 1; }
                         }
                     }
                 }
@@ -478,6 +614,7 @@ pub fn build_pit_feature_matrix(races: &[HistoricalRaceRecord]) -> Vec<Vec<[f64;
                     let mut last_pos = 0u32;
                     for (pos, idx) in finishers {
                         let r = &race.runners[idx];
+                        let won = pos == 1;
                         if pos == 1 {
                             cum_lengths = 0.0;
                         } else if pos > last_pos {
@@ -495,6 +632,10 @@ pub fn build_pit_feature_matrix(races: &[HistoricalRaceRecord]) -> Vec<Vec<[f64;
                         if let Some(w) = r.weight_kg {
                             hs.push_weight(w);
                         }
+                        if let Some(d) = r.entry_distance_m.or(race.distance_m) {
+                            hs.push_dist(d as f64);
+                        }
+                        hs.push_going(going_sc);
                         hs.push_outcome(
                             &track_low, day_date, r.actual_finish_pos, starters, race.prize_eur,
                             r.driver_jockey_key.as_deref(), r.equipment.as_deref(), r.rating_current,
@@ -504,6 +645,17 @@ pub fn build_pit_feature_matrix(races: &[HistoricalRaceRecord]) -> Vec<Vec<[f64;
                         }
                         if let Some(ref k) = r.trainer_key {
                             trainers.entry(k.clone()).or_default().record(r.actual_finish_pos);
+                        }
+                        if let (Some(ref dk), Some(ref tk)) = (&r.driver_jockey_key, &r.trainer_key) {
+                            combos.entry((dk.clone(), tk.clone())).or_default().record(r.actual_finish_pos);
+                        }
+                        let tt = track_totals.entry((tc_upper.clone(), race.discipline)).or_insert((0, 0));
+                        tt.0 += 1;
+                        if won { tt.1 += 1; }
+                        if let Some(ds) = r.draw_stall {
+                            let tg = track_gates.entry((tc_upper.clone(), race.discipline, gate_bucket(ds))).or_insert((0, 0));
+                            tg.0 += 1;
+                            if won { tg.1 += 1; }
                         }
                     }
 
@@ -517,6 +669,10 @@ pub fn build_pit_feature_matrix(races: &[HistoricalRaceRecord]) -> Vec<Vec<[f64;
                         if let Some(w) = r.weight_kg {
                             hs.push_weight(w);
                         }
+                        if let Some(d) = r.entry_distance_m.or(race.distance_m) {
+                            hs.push_dist(d as f64);
+                        }
+                        hs.push_going(going_sc);
                         hs.push_outcome(
                             &track_low, day_date, None, starters, race.prize_eur,
                             r.driver_jockey_key.as_deref(), r.equipment.as_deref(), r.rating_current,
@@ -526,6 +682,15 @@ pub fn build_pit_feature_matrix(races: &[HistoricalRaceRecord]) -> Vec<Vec<[f64;
                         }
                         if let Some(ref k) = r.trainer_key {
                             trainers.entry(k.clone()).or_default().record(None);
+                        }
+                        if let (Some(ref dk), Some(ref tk)) = (&r.driver_jockey_key, &r.trainer_key) {
+                            combos.entry((dk.clone(), tk.clone())).or_default().record(None);
+                        }
+                        let tt = track_totals.entry((tc_upper.clone(), race.discipline)).or_insert((0, 0));
+                        tt.0 += 1;
+                        if let Some(ds) = r.draw_stall {
+                            let tg = track_gates.entry((tc_upper.clone(), race.discipline, gate_bucket(ds))).or_insert((0, 0));
+                            tg.0 += 1;
                         }
                     }
                 }
@@ -540,41 +705,49 @@ mod tests {
     use super::*;
     use ippica_contracts::HistoricalRunnerRecord;
 
-    /// Verifica che al giorno 1 tutte le nuove feature PIT siano neutrali e al giorno 2 premino i dati precedenti.
+    /// Verifica che al giorno 1 tutte le nuove feature PIT 16D siano neutrali e al giorno 2+ siano causali.
     #[test]
     fn test_pit_no_same_day_leakage() {
-        let mk_run = |id: &str, t: &str, pos: Option<u32>, dj: &str| HistoricalRunnerRecord {
+        let mk_run = |id: &str, t: &str, pos: Option<u32>, dj: &str, tr: &str, oo: Option<f64>, op: Option<f64>| HistoricalRunnerRecord {
             horse_id: id.into(), horse_name: id.into(), saddle_number: Some(1), draw_stall: None,
             is_scratched: false, entry_distance_m: Some(1600), weight_kg: None, rating_current: None,
-            odds_pre_race: None, actual_tote_odds: Some(2.5), actual_finish_pos: pos,
-            actual_time_or_margin: Some(t.into()), driver_jockey_key: Some(dj.into()), trainer_key: None,
-            recent_form_code: None, age: Some(5), sex: Some("c".into()), equipment: None,
+            odds_pre_race: op, odds_opening: oo, actual_tote_odds: Some(2.5), actual_place_payout_eur: None,
+            actual_finish_pos: pos, actual_time_or_margin: Some(t.into()), driver_jockey_key: Some(dj.into()),
+            trainer_key: Some(tr.into()), recent_form_code: None, age: Some(5), sex: Some("c".into()), equipment: None,
         };
         let r1 = HistoricalRaceRecord {
             race_db_id: 1, meeting_date: "2026-01-01".into(), track_code: "IT1".into(), track_name: "Roma".into(),
             discipline: Discipline::Trotto, is_foreign: false, race_number: 1, prize_eur: Some(5000.0),
-            distance_m: Some(1600), going: None, win_payout_eur: Some(2.5),
-            runners: vec![mk_run("A", "13.0", Some(1), "dA"), mk_run("B", "16.5", None, "dB")],
+            distance_m: Some(1600), track_type: None, going: None, win_payout_eur: Some(2.5),
+            runners: vec![mk_run("A", "13.0", Some(1), "dA", "tA", None, None), mk_run("B", "16.5", None, "dB", "tB", None, None)],
         };
         let r2 = HistoricalRaceRecord {
-            race_db_id: 2, meeting_date: "2026-01-12".into(),
-            runners: vec![mk_run("A", "13.1", Some(1), "dA"), mk_run("B", "16.0", Some(2), "dA")],
+            race_db_id: 2, meeting_date: "2026-01-12".into(), distance_m: Some(2000),
+            runners: vec![
+                mk_run("A", "13.1", Some(1), "dA", "tA", Some(3.0), Some(2.0)),
+                mk_run("B", "16.0", Some(2), "dA", "tB", Some(2.0), Some(3.0)),
+            ],
             ..r1.clone()
         };
         let feats = build_pit_feature_matrix(&[r1, r2]);
-        // Giorno 1: speed_z, form_z, connections_z, layoff_score, jockey_switch_z, profile_signal_z neutrali
+        // Giorno 1: tutte le feature storiche (incluso combo e track bias) neutrali
         assert!((feats[0][0][0] - feats[0][1][0]).abs() < 1e-9);
         assert!((feats[0][0][4] - feats[0][1][4]).abs() < 1e-9);
         assert!((feats[0][0][6] - feats[0][1][6]).abs() < 1e-9);
         assert!(feats[0][0][8].abs() < 1e-9);
         assert!(feats[0][0][10].abs() < 1e-9);
         assert!(feats[0][0][11].abs() < 1e-9);
-        // Giorno 2 (11 giorni dopo): layoff fresco (+0.6), A migliore per speed/form/no-RP, B riceve jockey_switch positivo verso dA
+        assert!(feats[0][0][12].abs() < 1e-9);
+        assert!(feats[0][0][14].abs() < 1e-9);
+        assert!(feats[0][0][15].abs() < 1e-9);
+        // Giorno 2: layoff (+0.6), speed/form/no-RP, steam positivo su A e drift negativo su B, sinergia (dA,tA) > (dA,tB)
         assert!((feats[1][0][8] - 0.6).abs() < 1e-9);
         assert!(feats[1][0][0] > feats[1][1][0]);
         assert!(feats[1][0][4] > feats[1][1][4]);
         assert!(feats[1][1][10] > feats[1][0][10]);
         assert!(feats[1][0][11] > feats[1][1][11]);
+        assert!(feats[1][0][12] > 0.0 && feats[1][1][12] < 0.0, "MktMv deve rilevare steam su A e drift su B");
+        assert!(feats[1][0][14] > feats[1][1][14], "Combo (dA,tA) vincente deve battere (dA,tB)");
     }
 
     /// Verifica che nel Galoppo i distacchi cumulati, il delta peso storico e il rating PIT siano causali.
@@ -583,14 +756,14 @@ mod tests {
         let mk = |id: &str, wt: f64, rt: f64, pos: u32, tm: &str, eq: Option<&str>| HistoricalRunnerRecord {
             horse_id: id.into(), horse_name: id.into(), saddle_number: Some(pos), draw_stall: Some(pos),
             is_scratched: false, entry_distance_m: None, weight_kg: Some(wt), rating_current: Some(rt),
-            odds_pre_race: None, actual_tote_odds: Some(3.0), actual_finish_pos: Some(pos),
-            actual_time_or_margin: Some(tm.into()), driver_jockey_key: None, trainer_key: None,
+            odds_pre_race: None, odds_opening: None, actual_tote_odds: Some(3.0), actual_place_payout_eur: None,
+            actual_finish_pos: Some(pos), actual_time_or_margin: Some(tm.into()), driver_jockey_key: None, trainer_key: None,
             recent_form_code: None, age: Some(4), sex: Some("c".into()), equipment: eq.map(str::to_string),
         };
         let r1 = HistoricalRaceRecord {
             race_db_id: 1, meeting_date: "2026-01-01".into(), track_code: "IT1".into(), track_name: "Roma".into(),
             discipline: Discipline::Galoppo, is_foreign: false, race_number: 1, prize_eur: Some(8000.0),
-            distance_m: Some(1600), going: Some("Pesante".into()), win_payout_eur: Some(3.0),
+            distance_m: Some(1600), track_type: None, going: Some("Pesante".into()), win_payout_eur: Some(3.0),
             runners: vec![
                 mk("A", 60.0, 95.0, 1, "1.36.0", None),
                 mk("B", 56.0, 60.0, 2, "1 1/2", None),
@@ -623,14 +796,14 @@ mod tests {
         let mk = |id: &str, saddle: Option<u32>, rt: f64, pos: Option<u32>| HistoricalRunnerRecord {
             horse_id: id.into(), horse_name: id.into(), saddle_number: saddle, draw_stall: None,
             is_scratched: false, entry_distance_m: Some(1600), weight_kg: Some(57.0), rating_current: Some(rt),
-            odds_pre_race: None, actual_tote_odds: Some(3.0), actual_finish_pos: pos,
-            actual_time_or_margin: None, driver_jockey_key: None, trainer_key: None,
+            odds_pre_race: None, odds_opening: None, actual_tote_odds: Some(3.0), actual_place_payout_eur: None,
+            actual_finish_pos: pos, actual_time_or_margin: None, driver_jockey_key: None, trainer_key: None,
             recent_form_code: Some("1-1-1".into()), age: Some(5), sex: Some("c".into()), equipment: None,
         };
         let race = HistoricalRaceRecord {
             race_db_id: 1, meeting_date: "2026-01-01".into(), track_code: "FR1".into(), track_name: "Vincennes".into(),
             discipline: Discipline::Trotto, is_foreign: true, race_number: 1, prize_eur: Some(10000.0),
-            distance_m: Some(2100), going: None, win_payout_eur: None,
+            distance_m: Some(2100), track_type: None, going: None, win_payout_eur: None,
             runners: vec![
                 mk("H1", Some(1), 110.0, Some(1)),
                 mk("H2", Some(2), 50.0, Some(2)),
@@ -644,6 +817,7 @@ mod tests {
             assert!(feats[0][k][4].abs() < 1e-9);
             assert!(feats[0][k][5].abs() < 1e-9);
             assert!(feats[0][k][7].abs() < 1e-9, "Con copertura < 90% aptitude_z deve essere neutrale");
+            assert!(feats[0][k][15].abs() < 1e-9, "Con copertura < 90% track_gate_bias_z deve essere neutrale");
         }
     }
 }

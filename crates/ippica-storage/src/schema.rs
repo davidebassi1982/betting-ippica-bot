@@ -272,7 +272,7 @@ pub fn load_wfo_settings(conn: &Connection) -> Result<Option<WfoUiSettings>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ippica_contracts::{Discipline, ScopeKind, WfoModelKind};
+    use ippica_contracts::{BetMarketKind, Discipline, ScopeKind, StakingMode, WfoModelKind};
 
     /// Verifica persistenza e reset di Backtest, Test, Stake, Epoche e flag linea EV in SQLite.
     #[test]
@@ -292,8 +292,17 @@ mod tests {
             discipline: Some(Discipline::Trotto),
             only_value_bets: true,
             show_ev_line: false,
-            max_market_weight: 0.70,
+            max_market_weight: 0.85,
             max_bets_per_race: 3,
+            bet_market: BetMarketKind::Place,
+            staking_mode: StakingMode::FractionalKelly,
+            kelly_fraction: 0.15,
+            edge_odds_slope: 4.5,
+            enable_skill_gate: true,
+            enable_causal_blacklist: true,
+            min_fit_races: 40,
+            max_prob_pct: 40.0,
+            max_edge_pct: 60.0,
         };
         save_wfo_settings(&conn, &saved, "2026-12-27T22:50:00Z").unwrap();
         let loaded = load_wfo_settings(&conn).unwrap().unwrap();

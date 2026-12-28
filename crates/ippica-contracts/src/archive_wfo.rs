@@ -58,7 +58,11 @@ pub struct HistoricalRunnerRecord {
     pub weight_kg: Option<f64>,
     pub rating_current: Option<f64>,
     pub odds_pre_race: Option<f64>,
+    #[serde(default)]
+    pub odds_opening: Option<f64>,
     pub actual_tote_odds: Option<f64>,
+    #[serde(default)]
+    pub actual_place_payout_eur: Option<f64>,
     pub actual_finish_pos: Option<u32>,
     #[serde(default)]
     pub actual_time_or_margin: Option<String>,
@@ -85,9 +89,77 @@ pub struct HistoricalRaceRecord {
     pub race_number: u32,
     pub prize_eur: Option<f64>,
     pub distance_m: Option<u32>,
+    #[serde(default)]
+    pub track_type: Option<String>,
     pub going: Option<String>,
     pub win_payout_eur: Option<f64>,
     pub runners: Vec<HistoricalRunnerRecord>,
+}
+
+/// Mercato scommessa simulato dal motore WFO.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum BetMarketKind {
+    #[default]
+    Win,
+    Place,
+}
+
+impl BetMarketKind {
+    /// Restituisce l'etichetta italiana del mercato.
+    pub fn label(self) -> &'static str {
+        match self {
+            BetMarketKind::Win => "Vincente",
+            BetMarketKind::Place => "Piazzato",
+        }
+    }
+
+    /// Restituisce la rappresentazione testuale salvata in SQLite o passata al payload JS.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BetMarketKind::Win => "win",
+            BetMarketKind::Place => "place",
+        }
+    }
+
+    /// Converte una stringa SQLite nel tipo `BetMarketKind`.
+    pub fn from_db_str(s: &str) -> Self {
+        if s.trim().eq_ignore_ascii_case("place") {
+            BetMarketKind::Place
+        } else {
+            BetMarketKind::Win
+        }
+    }
+}
+
+/// Strategia di dimensionamento dello stake nel WFO.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum StakingMode {
+    #[default]
+    Flat,
+    FractionalKelly,
+}
+
+impl StakingMode {
+    /// Restituisce l'etichetta italiana della strategia di staking.
+    pub fn label(self) -> &'static str {
+        match self {
+            StakingMode::Flat => "Fisso",
+            StakingMode::FractionalKelly => "Kelly Fraz.",
+        }
+    }
+}
+
+/// Decile di calibrazione probabilistica (`reliability`) e confronto EV vs ROI reale.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CalibrationBin {
+    pub bin_low: f64,
+    pub bin_high: f64,
+    pub count: usize,
+    pub avg_pred_prob: f64,
+    pub actual_win_rate: f64,
+    pub bet_count: usize,
+    pub avg_ev_roi_pct: f64,
+    pub actual_roi_pct: f64,
 }
 
 /// Tipo di modello addestrato dal motore Walk-Forward Optimization.
@@ -123,6 +195,24 @@ pub struct WfoConfig {
     pub max_market_weight: f64,
     #[serde(default = "default_max_bets_per_race_cfg")]
     pub max_bets_per_race: u32,
+    #[serde(default)]
+    pub bet_market: BetMarketKind,
+    #[serde(default)]
+    pub staking_mode: StakingMode,
+    #[serde(default = "default_kelly_fraction")]
+    pub kelly_fraction: f64,
+    #[serde(default = "default_edge_odds_slope")]
+    pub edge_odds_slope: f64,
+    #[serde(default = "default_true")]
+    pub enable_skill_gate: bool,
+    #[serde(default)]
+    pub enable_causal_blacklist: bool,
+    #[serde(default = "default_min_fit_races")]
+    pub min_fit_races: u32,
+    #[serde(default = "default_max_prob_pct")]
+    pub max_prob_pct: f64,
+    #[serde(default = "default_max_edge_pct")]
+    pub max_edge_pct: f64,
 }
 
 /// Epoche predefinite di addestramento per la rete neurale GPU.
@@ -137,12 +227,42 @@ fn default_nn_lr() -> f32 {
 
 /// Limite superiore predefinito per il peso del mercato nel blending residuo.
 fn default_max_market_weight() -> f64 {
-    0.70
+    0.85
 }
 
 /// Numero massimo predefinito di puntate consentite per singola corsa.
 fn default_max_bets_per_race_cfg() -> u32 {
     3
+}
+
+/// Frazione di Kelly predefinita quando `staking_mode = FractionalKelly`.
+fn default_kelly_fraction() -> f64 {
+    0.15
+}
+
+/// Incremento percentuale minimo dell'edge per unità di `ln(quota)`.
+fn default_edge_odds_slope() -> f64 {
+    4.0
+}
+
+/// Numero minimo predefinito di gare di fit richieste per addestrare un singolo ippodromo.
+fn default_min_fit_races() -> u32 {
+    5
+}
+
+/// Limite superiore percentuale predefinito per la probabilità stimata delle puntate.
+fn default_max_prob_pct() -> f64 {
+    100.0
+}
+
+/// Limite superiore percentuale predefinito per l'edge stimato delle puntate.
+fn default_max_edge_pct() -> f64 {
+    100.0
+}
+
+/// Numero predefinito di posti pagati per una selezione autobet.
+fn default_place_slots_sel() -> u32 {
+    1
 }
 
 impl Default for WfoConfig {
@@ -164,6 +284,15 @@ impl Default for WfoConfig {
             nn_learning_rate: default_nn_lr(),
             max_market_weight: default_max_market_weight(),
             max_bets_per_race: default_max_bets_per_race_cfg(),
+            bet_market: BetMarketKind::Win,
+            staking_mode: StakingMode::Flat,
+            kelly_fraction: default_kelly_fraction(),
+            edge_odds_slope: default_edge_odds_slope(),
+            enable_skill_gate: true,
+            enable_causal_blacklist: false,
+            min_fit_races: default_min_fit_races(),
+            max_prob_pct: default_max_prob_pct(),
+            max_edge_pct: default_max_edge_pct(),
         }
     }
 }
@@ -238,6 +367,8 @@ pub struct WfoFoldBetDetail {
     pub actual_finish_pos: Option<u32>,
     #[serde(default)]
     pub model_used: String,
+    #[serde(default)]
+    pub bet_market: BetMarketKind,
 }
 
 /// Statistiche OOS separate per uno specifico segmento `(Paese, Disciplina)` o singolo ippodromo.
@@ -372,6 +503,8 @@ pub struct WfoResult {
     pub today_prediction_end: String,
     #[serde(default)]
     pub compute_device: String,
+    #[serde(default)]
+    pub calibration_bins: Vec<CalibrationBin>,
 }
 
 /// Valore booleano predefinito `true` per i campi `serde(default)`.
@@ -404,6 +537,24 @@ pub struct WfoUiSettings {
     pub max_market_weight: f64,
     #[serde(default = "default_max_bets_per_race_cfg")]
     pub max_bets_per_race: u32,
+    #[serde(default)]
+    pub bet_market: BetMarketKind,
+    #[serde(default)]
+    pub staking_mode: StakingMode,
+    #[serde(default = "default_kelly_fraction")]
+    pub kelly_fraction: f64,
+    #[serde(default = "default_edge_odds_slope")]
+    pub edge_odds_slope: f64,
+    #[serde(default = "default_true")]
+    pub enable_skill_gate: bool,
+    #[serde(default)]
+    pub enable_causal_blacklist: bool,
+    #[serde(default = "default_min_fit_races")]
+    pub min_fit_races: u32,
+    #[serde(default = "default_max_prob_pct")]
+    pub max_prob_pct: f64,
+    #[serde(default = "default_max_edge_pct")]
+    pub max_edge_pct: f64,
 }
 
 impl WfoUiSettings {
@@ -423,6 +574,15 @@ impl WfoUiSettings {
             show_ev_line,
             max_market_weight: cfg.max_market_weight,
             max_bets_per_race: cfg.max_bets_per_race.clamp(1, 10),
+            bet_market: cfg.bet_market,
+            staking_mode: cfg.staking_mode,
+            kelly_fraction: cfg.kelly_fraction,
+            edge_odds_slope: cfg.edge_odds_slope,
+            enable_skill_gate: cfg.enable_skill_gate,
+            enable_causal_blacklist: cfg.enable_causal_blacklist,
+            min_fit_races: cfg.min_fit_races.clamp(3, 200),
+            max_prob_pct: cfg.max_prob_pct.clamp(15.0, 100.0),
+            max_edge_pct: cfg.max_edge_pct.clamp(10.0, 500.0),
         }
     }
 
@@ -438,12 +598,21 @@ impl WfoUiSettings {
         cfg.country = self.country.clone();
         cfg.discipline = self.discipline;
         cfg.only_value_bets = self.only_value_bets;
-        cfg.max_market_weight = self.max_market_weight.clamp(0.0, 0.95);
+        cfg.max_market_weight = self.max_market_weight.clamp(0.0, 0.98);
         cfg.max_bets_per_race = self.max_bets_per_race.clamp(1, 10);
+        cfg.bet_market = self.bet_market;
+        cfg.staking_mode = self.staking_mode;
+        cfg.kelly_fraction = self.kelly_fraction.clamp(0.05, 0.50);
+        cfg.edge_odds_slope = self.edge_odds_slope.clamp(0.0, 30.0);
+        cfg.enable_skill_gate = self.enable_skill_gate;
+        cfg.enable_causal_blacklist = self.enable_causal_blacklist;
+        cfg.min_fit_races = self.min_fit_races.clamp(3, 200);
+        cfg.max_prob_pct = self.max_prob_pct.clamp(15.0, 100.0);
+        cfg.max_edge_pct = self.max_edge_pct.clamp(10.0, 500.0);
     }
 }
 
-/// Singola selezione Vincente da inserire nella schedina su `https://www.snai.it/ippica`.
+/// Singola selezione Vincente o Piazzato da inserire nella schedina su `https://www.snai.it/ippica`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AutobetSelection {
     pub track_name: String,
@@ -452,6 +621,10 @@ pub struct AutobetSelection {
     pub saddle_number: Option<u32>,
     pub horse_name: String,
     pub expected_odds: Option<f64>,
+    #[serde(default)]
+    pub bet_market: BetMarketKind,
+    #[serde(default = "default_place_slots_sel")]
+    pub place_slots: u32,
 }
 
 /// Richiesta di apertura browser e inserimento automatico delle puntate (senza login né invio).

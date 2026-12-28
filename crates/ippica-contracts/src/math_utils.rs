@@ -116,8 +116,11 @@ pub fn apply_market_residual(res_logits: &[f64], market_probs: &[f64], alpha: f6
     softmax(&comb, 1.0)
 }
 
-/// Formula esatta di Harville per la probabilità di piazzamento nei primi `k` (1, 2 o 3).
-pub fn harville_place_probabilities(win_probs: &[f64], k: usize) -> Vec<f64> {
+/// Esponente empirico di Stern/Henery per correggere il bias di Harville sui favoriti nel Piazzato.
+pub const PLACE_HARVILLE_GAMMA: f64 = 0.78;
+
+/// Formula di Harville scontata secondo Stern/Henery (`p_i^gamma`) per la probabilità di piazzamento nei primi `k` (1, 2 o 3).
+pub fn harville_place_probabilities_gamma(win_probs: &[f64], k: usize, gamma: f64) -> Vec<f64> {
     let n = win_probs.len();
     if n == 0 {
         return Vec::new();
@@ -125,6 +128,9 @@ pub fn harville_place_probabilities(win_probs: &[f64], k: usize) -> Vec<f64> {
     if k <= 1 || n <= 1 {
         return win_probs.to_vec();
     }
+    let g_exp = gamma.clamp(0.50, 1.20);
+    let g: Vec<f64> = win_probs.iter().map(|&p| p.max(1e-12).powf(g_exp)).collect();
+    let g_sum: f64 = g.iter().sum();
     let mut out = vec![0.0; n];
     for i in 0..n {
         let pi = win_probs[i];
@@ -134,8 +140,8 @@ pub fn harville_place_probabilities(win_probs: &[f64], k: usize) -> Vec<f64> {
                 continue;
             }
             let pa = win_probs[a];
-            let rem1 = (1.0 - pa).max(1e-12);
-            p_top2 += pa * (pi / rem1);
+            let rem1 = (g_sum - g[a]).max(1e-12);
+            p_top2 += pa * (g[i] / rem1);
         }
         if k == 2 {
             out[i] = p_top2.clamp(0.0, 0.999);
@@ -147,19 +153,28 @@ pub fn harville_place_probabilities(win_probs: &[f64], k: usize) -> Vec<f64> {
                 continue;
             }
             let pa = win_probs[a];
-            let rem1 = (1.0 - pa).max(1e-12);
+            let rem1 = (g_sum - g[a]).max(1e-12);
             for b in 0..n {
                 if b == i || b == a {
                     continue;
                 }
-                let pb = win_probs[b];
-                let rem2 = (1.0 - pa - pb).max(1e-12);
-                p_third += pa * (pb / rem1) * (pi / rem2);
+                let rem2 = (g_sum - g[a] - g[b]).max(1e-12);
+                p_third += pa * (g[b] / rem1) * (g[i] / rem2);
             }
         }
         out[i] = (p_top2 + p_third).clamp(0.0, 0.999);
     }
     out
+}
+
+/// Formula di Harville scontata (`gamma = PLACE_HARVILLE_GAMMA`) per la probabilità di piazzamento nei primi `k` (1, 2 o 3).
+pub fn harville_place_probabilities(win_probs: &[f64], k: usize) -> Vec<f64> {
+    harville_place_probabilities_gamma(win_probs, k, PLACE_HARVILLE_GAMMA)
+}
+
+/// Stima la quota Piazzato implicita a partire dalla probabilità di piazzamento di mercato e dall'aggio empirico `place_vig`.
+pub fn estimate_place_odds(market_place_prob: f64, place_vig: f64) -> f64 {
+    (1.0 / (market_place_prob.max(0.04) * place_vig.clamp(1.05, 1.80))).clamp(1.05, 15.0)
 }
 
 /// Rimuove il margine del bookmaker (de-vig) da un vettore di quote opzionali se la copertura supera `min_coverage`.
@@ -360,5 +375,21 @@ mod tests {
         assert!((dd_down - 40.0).abs() < 1e-9);
 
         assert_eq!(compute_equity_shape_metrics(&[], 10.0), (0.0, 0.0, 0.0));
+    }
+
+    /// Verifica che Stern/Henery (`gamma = 0.78`) conservi la somma `k`, riduca i favoriti e alzi gli outsider.
+    #[test]
+    fn test_harville_stern_reduces_favorite_bias() {
+        let p = vec![0.45, 0.25, 0.14, 0.08, 0.04, 0.04];
+        let raw2 = harville_place_probabilities_gamma(&p, 2, 1.0);
+        let st2 = harville_place_probabilities_gamma(&p, 2, PLACE_HARVILLE_GAMMA);
+        let raw3 = harville_place_probabilities_gamma(&p, 3, 1.0);
+        let st3 = harville_place_probabilities_gamma(&p, 3, PLACE_HARVILLE_GAMMA);
+        assert!((st2.iter().sum::<f64>() - 2.0).abs() < 1e-6);
+        assert!((st3.iter().sum::<f64>() - 3.0).abs() < 1e-6);
+        assert!(st2[0] < raw2[0], "Il favorito top-2 deve diminuire con Stern");
+        assert!(st3[0] < raw3[0], "Il favorito top-3 deve diminuire con Stern");
+        assert!(st3[4] > raw3[4], "L'outsider top-3 deve aumentare con Stern");
+        assert!(estimate_place_odds(0.50, 1.25) < estimate_place_odds(0.50, 1.15));
     }
 }

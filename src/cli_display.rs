@@ -69,9 +69,22 @@ pub fn print_wfo_report(res: &WfoResult) {
         m.max_drawdown_eur, m.max_drawdown_pct,
         m.calmar_ratio.map(|v| format!("{v:.2}")).unwrap_or_else(|| "-".into()),
     );
-    println!("Expectancy/Bet: {:+.2} € | Shape R²: {:+.2} | Ippodromi addestrati: {} | Streak W/L: {}/{} | OOS Brier: {} | OOS LogLoss: {}",
+    let active_trks = res.recommended_today_params.track_models.values().filter(|t| t.skill_passed).count();
+    let total_trks = res.recommended_today_params.track_models.len();
+    println!(
+        "Mercato: {} | Staking: {} | Slope Q: {:.1} | MinFit: {} | MaxP: {:.0}% | MaxEdge: {:.0}% | Gate Skill: {} | Blacklist OOS: {} | Ipp. attivi: {active_trks}/{total_trks}",
+        res.config.bet_market.label(),
+        res.config.staking_mode.label(),
+        res.config.edge_odds_slope,
+        res.config.min_fit_races,
+        res.config.max_prob_pct,
+        res.config.max_edge_pct,
+        if res.config.enable_skill_gate { "ON" } else { "OFF" },
+        if res.config.enable_causal_blacklist { "ON" } else { "OFF" },
+    );
+    println!("Expectancy/Bet: {:+.2} € | Shape R²: {:+.2} | Ippodromi totali: {} | Streak W/L: {}/{} | OOS Brier: {} | OOS LogLoss: {}",
         m.expectancy_per_bet_eur, m.equity_shape_score,
-        res.recommended_today_params.track_models.len(),
+        total_trks,
         m.max_win_streak, m.max_loss_streak,
         m.oos_brier_score.map(|v| format!("{v:.4}")).unwrap_or_else(|| "-".into()),
         m.oos_log_loss.map(|v| format!("{v:.4}")).unwrap_or_else(|| "-".into()),

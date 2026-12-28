@@ -8,8 +8,8 @@ use ippica_contracts::{
 /// Record giornaliero aggregato di scommesse, profitti reali e attesi prodotto dal motore WFO.
 pub type DailyLedgerRow = (String, usize, f64, f64, usize, usize);
 
-/// Singola scommessa simulata `(profitto_netto_eur, profitto_atteso_eur, vinta, quota_giocata)`.
-pub type BetOutcomeRow = (f64, f64, bool, f64);
+/// Singola scommessa simulata `(profitto_netto_eur, profitto_atteso_eur, vinta, quota_giocata, stake_eur)`.
+pub type BetOutcomeRow = (f64, f64, bool, f64, f64);
 
 /// Trasforma i ledger giornalieri e l'elenco scommesse in `Vec<EquityPoint>` e `ProfitabilityMetrics`.
 pub fn compute_equity_and_metrics(
@@ -50,7 +50,7 @@ pub fn compute_equity_and_metrics(
 
     let total_bets = bets.len();
     let total_wins = bets.iter().filter(|b| b.2).count();
-    let total_stake_eur = total_bets as f64 * stake_eur;
+    let total_stake_eur: f64 = bets.iter().map(|b| b.4).sum();
     let gross_win: f64 = bets.iter().filter(|b| b.0 > 0.0).map(|b| b.0).sum();
     let gross_loss: f64 = bets.iter().filter(|b| b.0 < 0.0).map(|b| b.0.abs()).sum();
     let net_profit_eur = cum;
@@ -83,7 +83,7 @@ pub fn compute_equity_and_metrics(
     let calmar_ratio = (max_dd > 1e-9).then_some(net_profit_eur / max_dd);
 
     let (mut cur_w, mut max_w, mut cur_l, mut max_l) = (0usize, 0usize, 0usize, 0usize);
-    for &(_, _, won, _) in bets {
+    for &(_, _, won, _, _) in bets {
         if won {
             cur_w += 1; cur_l = 0; max_w = max_w.max(cur_w);
         } else {
@@ -188,11 +188,11 @@ mod tests {
             ("2026-01-04".into(), 1, 30.0, 5.0, 2, 2),
         ];
         let bets = vec![
-            (20.0, 3.0, true, 3.0),
-            (-10.0, 2.0, false, 4.0),
-            (-10.0, 3.0, false, 5.0),
-            (15.0, 2.5, true, 2.5),
-            (15.0, 4.5, true, 2.5),
+            (20.0, 3.0, true, 3.0, 10.0),
+            (-10.0, 2.0, false, 4.0, 10.0),
+            (-10.0, 3.0, false, 5.0, 10.0),
+            (15.0, 2.5, true, 2.5, 10.0),
+            (15.0, 4.5, true, 2.5, 10.0),
         ];
         let (curve, m) = compute_equity_and_metrics(&daily, &bets, 10.0, 1.2, 3.4, 4);
         assert_eq!(curve.len(), 4);

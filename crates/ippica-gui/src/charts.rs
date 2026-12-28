@@ -3,7 +3,8 @@
 
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use ippica_contracts::{
-    EquityPoint, RealBetPerformanceSummary, WfoFoldBetDetail, WfoResult, WfoSegmentSummary,
+    CalibrationBin, EquityPoint, RealBetPerformanceSummary, WfoFoldBetDetail, WfoResult,
+    WfoSegmentSummary,
 };
 
 /// Cerca un riepilogo `WfoSegmentSummary` per chiave (segmento `"PAESE|D"` oppure ippodromo `"PAESE|D|TRK"`).
@@ -71,6 +72,7 @@ pub fn render_wfo_charts(
         ui.label(RichText::new("Vista secondaria:").size(12.0).color(Color32::GRAY));
         ui.selectable_value(chart_mode, 0, "Underwater Drawdown €");
         ui.selectable_value(chart_mode, 1, "P&L per Fold €");
+        ui.selectable_value(chart_mode, 2, "Calibrazione (Prob & EV)");
     });
 
     let plot_budget = (total_height - 34.0).max(120.0);
@@ -81,9 +83,101 @@ pub fn render_wfo_charts(
     ui.add_space(4.0);
     if *chart_mode == 0 {
         draw_drawdown_points(ui, pts, sec_h);
-    } else {
+    } else if *chart_mode == 1 {
         draw_fold_pnl_bars(ui, res, *show_ev_line, selected_segment.as_deref(), sec_h);
+    } else {
+        draw_calibration_panel(ui, &res.calibration_bins, sec_h);
     }
+}
+
+/// Disegna il pannello diagnostico di calibrazione: curva Reliability (`Prob vs Win%`) e barre `EV ROI vs Reale ROI`.
+fn draw_calibration_panel(ui: &mut egui::Ui, bins: &[CalibrationBin], height: f32) {
+    let total_w = ui.available_width().max(320.0);
+    let half_w = ((total_w - 8.0) * 0.5).max(150.0);
+    ui.horizontal(|ui| {
+        // 1) Reliability Diagram (Probabilità prevista vs Win Rate reale)
+        let (rect_l, resp_l) = ui.allocate_exact_size(Vec2::new(half_w, height), Sense::hover());
+        let pl = ui.painter_at(rect_l);
+        pl.rect_filled(rect_l, 4.0, Color32::from_rgb(13, 17, 23));
+        pl.rect_stroke(rect_l, 4.0, Stroke::new(1.0_f32, Color32::from_rgb(48, 56, 68)), egui::StrokeKind::Inside);
+        let plot_l = Rect::from_min_max(Pos2::new(rect_l.left() + 42.0, rect_l.top() + 20.0), Pos2::new(rect_l.right() - 12.0, rect_l.bottom() - 16.0));
+        pl.text(Pos2::new(plot_l.left() + 2.0, rect_l.top() + 9.0), Align2::LEFT_CENTER, "Reliability: Prob. Prevista vs Win% Reale", FontId::proportional(10.0), Color32::LIGHT_GRAY);
+        pl.line_segment([Pos2::new(plot_l.left(), plot_l.bottom()), Pos2::new(plot_l.right(), plot_l.top())], Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(150, 165, 185, 130)));
+        let non_empty: Vec<&CalibrationBin> = bins.iter().filter(|b| b.count > 0).collect();
+        if non_empty.is_empty() {
+            pl.text(plot_l.center(), Align2::CENTER_CENTER, "Nessun dato calibrazione", FontId::proportional(11.0), Color32::GRAY);
+        } else {
+            let max_p = non_empty.iter().map(|b| b.avg_pred_prob.max(b.actual_win_rate)).fold(30.0_f64, f64::max).clamp(30.0, 100.0);
+            let mx = |v: f64| plot_l.left() + ((v / max_p).clamp(0.0, 1.0) as f32) * plot_l.width();
+            let my = |v: f64| plot_l.bottom() - ((v / max_p).clamp(0.0, 1.0) as f32) * plot_l.height();
+            let pts: Vec<Pos2> = non_empty.iter().map(|b| Pos2::new(mx(b.avg_pred_prob), my(b.actual_win_rate))).collect();
+            if pts.len() >= 2 {
+                pl.add(egui::Shape::line(pts.clone(), Stroke::new(2.0_f32, Color32::from_rgb(80, 195, 255))));
+            }
+            for (b, &pt) in non_empty.iter().zip(pts.iter()) {
+                let c = if (b.actual_win_rate - b.avg_pred_prob).abs() <= 3.0 { Color32::LIGHT_GREEN } else { Color32::GOLD };
+                pl.circle_filled(pt, 3.6, c);
+            }
+            pl.text(Pos2::new(plot_l.left() - 5.0, plot_l.top()), Align2::RIGHT_CENTER, format!("{max_p:.0}%"), FontId::monospace(9.0), Color32::GRAY);
+            pl.text(Pos2::new(plot_l.left() - 5.0, plot_l.bottom()), Align2::RIGHT_CENTER, "0%", FontId::monospace(9.0), Color32::GRAY);
+            if let Some(pointer) = resp_l.hover_pos() {
+                if plot_l.contains(pointer) {
+                    if let Some((b, _)) = non_empty.iter().zip(pts.iter()).min_by(|(_, p1), (_, p2)| {
+                        (p1.x - pointer.x).abs().partial_cmp(&(p2.x - pointer.x).abs()).unwrap_or(std::cmp::Ordering::Equal)
+                    }) {
+                        let tip = format!(
+                            "Bin {:.0}–{:.0}% (n={})\nPrevista: {:.1}% | Reale: {:.1}%",
+                            b.bin_low, b.bin_high, b.count, b.avg_pred_prob, b.actual_win_rate
+                        );
+                        egui::show_tooltip_at_pointer(ui.ctx(), ui.layer_id(), egui::Id::new("cal_rel_tip"), |ui| {
+                            ui.label(RichText::new(tip).monospace().size(10.5));
+                        });
+                    }
+                }
+            }
+        }
+
+        // 2) Confronto EV ROI % vs Reale ROI % per decile con puntate
+        let (rect_r, resp_r) = ui.allocate_exact_size(Vec2::new(half_w, height), Sense::hover());
+        let pr = ui.painter_at(rect_r);
+        pr.rect_filled(rect_r, 4.0, Color32::from_rgb(13, 17, 23));
+        pr.rect_stroke(rect_r, 4.0, Stroke::new(1.0_f32, Color32::from_rgb(48, 56, 68)), egui::StrokeKind::Inside);
+        let plot_r = Rect::from_min_max(Pos2::new(rect_r.left() + 44.0, rect_r.top() + 20.0), Pos2::new(rect_r.right() - 12.0, rect_r.bottom() - 16.0));
+        pr.text(Pos2::new(plot_r.left() + 2.0, rect_r.top() + 9.0), Align2::LEFT_CENTER, "EV ROI% (azzurro) vs Reale ROI% (verde/rosso)", FontId::proportional(10.0), Color32::LIGHT_GRAY);
+        let bet_bins: Vec<&CalibrationBin> = bins.iter().filter(|b| b.bet_count > 0).collect();
+        if bet_bins.is_empty() {
+            pr.text(plot_r.center(), Align2::CENTER_CENTER, "Nessuna scommessa OOS", FontId::proportional(11.0), Color32::GRAY);
+        } else {
+            let max_abs = bet_bins.iter().map(|b| b.avg_ev_roi_pct.abs().max(b.actual_roi_pct.abs())).fold(20.0_f64, f64::max);
+            let y0 = plot_r.center().y;
+            pr.line_segment([Pos2::new(plot_r.left(), y0), Pos2::new(plot_r.right(), y0)], Stroke::new(0.9_f32, Color32::GRAY));
+            let slot_w = plot_r.width() / bet_bins.len() as f32;
+            for (i, b) in bet_bins.iter().enumerate() {
+                let cx = plot_r.left() + (i as f32 + 0.5) * slot_w;
+                let bw = (slot_w * 0.34).clamp(3.0, 22.0);
+                let he = ((b.avg_ev_roi_pct.abs() / max_abs) as f32) * (plot_r.height() * 0.45);
+                let (et, eb) = if b.avg_ev_roi_pct >= 0.0 { (y0 - he, y0) } else { (y0, y0 + he) };
+                pr.rect_filled(Rect::from_min_max(Pos2::new(cx - bw - 1.0, et), Pos2::new(cx - 1.0, eb)), 1.5, Color32::from_rgb(80, 190, 255));
+                let hr = ((b.actual_roi_pct.abs() / max_abs) as f32) * (plot_r.height() * 0.45);
+                let (rt, rb, rc) = if b.actual_roi_pct >= 0.0 { (y0 - hr, y0, Color32::from_rgb(66, 214, 130)) } else { (y0, y0 + hr, Color32::from_rgb(245, 98, 98)) };
+                pr.rect_filled(Rect::from_min_max(Pos2::new(cx + 1.0, rt), Pos2::new(cx + bw + 1.0, rb)), 1.5, rc);
+                pr.text(Pos2::new(cx, rect_r.bottom() - 8.0), Align2::CENTER_CENTER, format!("{:.0}%", b.bin_low), FontId::monospace(8.5), Color32::GRAY);
+            }
+            if let Some(pointer) = resp_r.hover_pos() {
+                if plot_r.contains(pointer) {
+                    let idx = (((pointer.x - plot_r.left()) / slot_w).floor() as usize).min(bet_bins.len() - 1);
+                    let b = bet_bins[idx];
+                    let tip = format!(
+                        "Decile {:.0}–{:.0}% ({} bet)\nEV ROI: {:+.1}% | Reale ROI: {:+.1}%",
+                        b.bin_low, b.bin_high, b.bet_count, b.avg_ev_roi_pct, b.actual_roi_pct
+                    );
+                    egui::show_tooltip_at_pointer(ui.ctx(), ui.layer_id(), egui::Id::new("cal_roi_tip"), |ui| {
+                        ui.label(RichText::new(tip).monospace().size(10.5));
+                    });
+                }
+            }
+        }
+    });
 }
 
 /// Disegna la curva dei guadagni cumulati per un insieme di `EquityPoint` (unificato, segmento o ippodromo).

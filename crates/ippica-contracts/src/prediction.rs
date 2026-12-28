@@ -1,14 +1,16 @@
 //! Tipi per parametri del modello, pronostici per cavallo e valutazione giornaliera.
 
+use crate::archive_wfo::BetMarketKind;
 use crate::domain::Discipline;
+use crate::math_utils::{de_vig_odds, estimate_place_odds, harville_place_probabilities};
 use serde::{Deserialize, Serialize};
 
 /// Dimensione del vettore di feature PIT per cavallo in ingresso alla rete Self-Attention residua.
-pub const NN_INPUT_DIM: usize = 12;
-/// Nomi brevi delle 12 feature PIT in ingresso alla rete Self-Attention residua.
+pub const NN_INPUT_DIM: usize = 16;
+/// Nomi brevi delle 16 feature PIT in ingresso alla rete Self-Attention residua.
 pub const NN_FEATURE_NAMES: [&str; NN_INPUT_DIM] = [
-    "Vel", "PesoC", "PesoΔ", "Terr", "Form", "Clas",
-    "Conn", "Apt", "Rip", "Mom", "JSw", "Prof",
+    "Vel", "PesoC", "PesoΔ", "Terr", "Form", "Clas", "Conn", "Apt",
+    "Rip", "Mom", "JSw", "Prof", "MktMv", "DistΔ", "Combo", "TrkBias",
 ];
 /// Dimensione latente (`d_model`) del blocco Self-Attention 1-Head.
 pub const NN_HIDDEN_DIM: usize = 8;
@@ -63,10 +65,25 @@ impl NeuralWeights {
             weights[w_out_c_off + o] = ((o as f32 * 1.43 + 0.77).sin()) * 0.03;
         }
         let skip_init = [
-            0.04_f32, 0.02, 0.01, 0.0, 0.04, 0.03, 0.03, 0.02, 0.02, 0.02, 0.02, 0.02,
+            0.04_f32, 0.02, 0.01, 0.0, 0.04, 0.03, 0.03, 0.02,
+            0.02, 0.02, 0.02, 0.02, 0.04, 0.02, 0.02, 0.02,
         ];
         for (i, &v) in skip_init.iter().enumerate() {
             weights[skip_off + i] = v;
+        }
+        Self {
+            input_dim: NN_INPUT_DIM,
+            hidden_dim: NN_HIDDEN_DIM,
+            weights,
+        }
+    }
+
+    /// Inizializza un modello residuo puramente lineare (solo i 16 pesi `skip`, blocco Self-Attention azzerato).
+    pub fn init_linear_only() -> Self {
+        let mut weights = vec![0.0_f32; NN_PARAM_COUNT];
+        let skip_off = NN_PARAM_COUNT - NN_INPUT_DIM;
+        for i in 0..NN_INPUT_DIM {
+            weights[skip_off + i] = if i == 3 { 0.0 } else { 0.02 };
         }
         Self {
             input_dim: NN_INPUT_DIM,
@@ -186,6 +203,31 @@ fn default_max_bets_per_race() -> u32 {
     3
 }
 
+/// Restituisce `true` come valore predefinito per campi `serde(default)`.
+fn default_true() -> bool {
+    true
+}
+
+/// Probabilità massima predefinita per le puntate consigliate (`1.0` = nessun tetto).
+fn default_max_prob() -> f64 {
+    1.0
+}
+
+/// Edge massimo percentuale predefinito per le puntate consigliate.
+fn default_max_edge_pct_model() -> f64 {
+    100.0
+}
+
+/// Aggio Piazzato predefinito per corse con 2 posti pagati (4–7 partenti).
+fn default_place_vig_2() -> f64 {
+    1.26
+}
+
+/// Aggio Piazzato predefinito per corse con 3 posti pagati (8+ partenti).
+fn default_place_vig_3() -> f64 {
+    1.24
+}
+
 /// Restituisce la chiave canonica di un segmento `(Paese, Disciplina)` (es. `"REGNO UNITO|G"`).
 pub fn segment_key(country: &str, disc: Discipline) -> String {
     format!("{}|{}", country.trim().to_ascii_uppercase(), disc.as_code())
@@ -248,6 +290,16 @@ pub struct SegmentModelParams {
     pub skip_weights: Vec<f32>,
     #[serde(default)]
     pub linear_weights: [f64; 4],
+    #[serde(default)]
+    pub edge_odds_slope: f64,
+    #[serde(default = "default_true")]
+    pub skill_passed: bool,
+    #[serde(default)]
+    pub cal_ll_gain: f64,
+    #[serde(default = "default_max_prob")]
+    pub max_prob: f64,
+    #[serde(default = "default_max_edge_pct_model")]
+    pub max_edge_pct: f64,
 }
 
 /// Parametri ottimizzabili del modello di previsione e delle regole di puntata.
@@ -260,7 +312,13 @@ pub struct ModelParams {
     pub softmax_temp: f64,
     pub market_weight: f64,
     pub min_edge_pct: f64,
+    #[serde(default)]
+    pub edge_odds_slope: f64,
+    #[serde(default = "default_max_edge_pct_model")]
+    pub max_edge_pct: f64,
     pub min_prob: f64,
+    #[serde(default = "default_max_prob")]
+    pub max_prob: f64,
     #[serde(default = "default_min_odds")]
     pub min_odds: f64,
     pub max_odds: f64,
@@ -268,6 +326,12 @@ pub struct ModelParams {
     pub max_race_aggio_pct: f64,
     #[serde(default = "default_max_bets_per_race")]
     pub max_bets_per_race: u32,
+    #[serde(default)]
+    pub bet_market: BetMarketKind,
+    #[serde(default = "default_place_vig_2")]
+    pub place_vig_slots2: f64,
+    #[serde(default = "default_place_vig_3")]
+    pub place_vig_slots3: f64,
     #[serde(default)]
     pub neural_weights: Option<NeuralWeights>,
     #[serde(default)]
@@ -289,11 +353,17 @@ impl Default for ModelParams {
             softmax_temp: 1.0,
             market_weight: 0.0,
             min_edge_pct: 8.0,
+            edge_odds_slope: 0.0,
+            max_edge_pct: default_max_edge_pct_model(),
             min_prob: 0.12,
+            max_prob: default_max_prob(),
             min_odds: default_min_odds(),
             max_odds: 10.0,
             max_race_aggio_pct: default_max_race_aggio_pct(),
             max_bets_per_race: default_max_bets_per_race(),
+            bet_market: BetMarketKind::Win,
+            place_vig_slots2: default_place_vig_2(),
+            place_vig_slots3: default_place_vig_3(),
             neural_weights: None,
             neural_weights_trotto: None,
             segment_models: std::collections::BTreeMap::new(),
@@ -366,7 +436,10 @@ impl ModelParams {
         out.softmax_temp = seg.softmax_temp;
         out.market_weight = seg.market_weight;
         out.min_edge_pct = seg.min_edge_pct;
+        out.edge_odds_slope = seg.edge_odds_slope;
+        out.max_edge_pct = seg.max_edge_pct;
         out.min_prob = seg.min_prob;
+        out.max_prob = seg.max_prob;
         out.min_odds = seg.min_odds;
         out.max_odds = seg.max_odds;
         out.max_race_aggio_pct = seg.max_race_aggio_pct;
@@ -401,6 +474,7 @@ impl ModelParams {
 
     /// Risolve esclusivamente il modello dedicato allo specifico ippodromo `(country, disc, track_code)`,
     /// azzerando i pesi globali di disciplina per evitare qualsiasi fallback gerarchico.
+    /// Restituisce `None` se l'ippodromo è assente o non ha superato il gate di skill/blacklist (`!skill_passed`).
     pub fn resolve_track_model(
         &self,
         country: &str,
@@ -408,6 +482,9 @@ impl ModelParams {
         track_code: &str,
     ) -> Option<(ModelParams, String)> {
         let trk = self.track_models.get(&track_segment_key(country, disc, track_code))?;
+        if !trk.skill_passed {
+            return None;
+        }
         let mut out = ModelParams {
             neural_weights: None,
             neural_weights_trotto: None,
@@ -419,15 +496,16 @@ impl ModelParams {
         let lbl = if !trk.model_label.is_empty() {
             trk.model_label.clone()
         } else if trk.has_neural || trk.neural_weights.as_ref().is_some_and(NeuralWeights::is_compatible) {
-            "SA12 Ippodromo".to_string()
+            "SA16 Ippodromo".to_string()
         } else {
-            "Lin. Ippodromo".to_string()
+            "Lin16 Ippodromo".to_string()
         };
         Some((out, lbl))
     }
 
     /// Restituisce `(parametri, etichetta_modello)` per la corsa: se `track_models` è popolato, usa solo
-    /// il modello dell'ippodromo senza alcun fallback a paese/disciplina (`"Non addestrato"` se assente).
+    /// il modello dell'ippodromo senza alcun fallback a paese/disciplina (`"Non addestrato"` se assente,
+    /// oppure la label di astensione/blacklist se `!skill_passed`).
     pub fn effective_for_race(
         &self,
         country: &str,
@@ -438,6 +516,12 @@ impl ModelParams {
             return res;
         }
         if !self.track_models.is_empty() {
+            let lbl = self
+                .track_models
+                .get(&track_segment_key(country, disc, track_code))
+                .filter(|t| !t.skill_passed && !t.model_label.is_empty())
+                .map(|t| t.model_label.clone())
+                .unwrap_or_else(|| "Non addestrato".to_string());
             let light = ModelParams {
                 neural_weights: None,
                 neural_weights_trotto: None,
@@ -445,7 +529,7 @@ impl ModelParams {
                 track_models: std::collections::BTreeMap::new(),
                 ..self.clone()
             };
-            return (light, "Non addestrato".to_string());
+            return (light, lbl);
         }
         let mut out = ModelParams {
             segment_models: std::collections::BTreeMap::new(),
@@ -473,19 +557,63 @@ impl ModelParams {
 }
 
 impl ModelParams {
-    /// Indica se un partente soddisfa le regole di puntata del modello (fascia quote, probabilità ed edge minimi).
-    pub fn is_recommended_bet(&self, p: &RunnerPrediction) -> bool {
-        if p.is_scratched {
-            return false;
+    /// Restituisce l'aggio Piazzato empirico in base al numero di posti pagati (2 o 3).
+    pub fn place_vig_for_slots(&self, slots: u32) -> f64 {
+        if slots <= 2 {
+            self.place_vig_slots2
+        } else {
+            self.place_vig_slots3
         }
-        let Some(q) = p.odds_current.filter(|&q| q > 1.0 && q >= self.min_odds && q <= self.max_odds) else {
-            return false;
-        };
-        p.prob_win_final >= self.min_prob && (p.prob_win_final * q - 1.0) * 100.0 >= self.min_edge_pct
     }
 
-    /// Restituisce fino a `max_bets_per_race` puntate consigliate per una corsa; se `track_models` è popolato
-    /// e l'ippodromo non ha modello dedicato, restituisce lista vuota (zero puntate di fallback).
+    /// Stima la quota Piazzato pre-gara di ogni partente in `race.predictions` usando Stern/Henery e aggio `t-2`.
+    pub fn estimated_place_odds_for_race(&self, race: &RacePrediction) -> Vec<Option<f64>> {
+        let mut out = vec![None; race.predictions.len()];
+        if race.place_slots < 2 {
+            return out;
+        }
+        let active_idx: Vec<usize> = race
+            .predictions
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| !p.is_scratched)
+            .map(|(i, _)| i)
+            .collect();
+        let odds_vec: Vec<Option<f64>> = active_idx
+            .iter()
+            .map(|&i| race.predictions[i].odds_current.filter(|&q| q > 1.0))
+            .collect();
+        let Some(mp) = de_vig_odds(&odds_vec, 0.90) else {
+            return out;
+        };
+        let pm_place = harville_place_probabilities(&mp, race.place_slots as usize);
+        let vig = self.place_vig_for_slots(race.place_slots);
+        for (k, &orig_i) in active_idx.iter().enumerate() {
+            out[orig_i] = Some(estimate_place_odds(pm_place[k], vig));
+        }
+        out
+    }
+
+    /// Verifica se una coppia `(probabilità, quota)` soddisfa soglie, tetti anti-overconfidence ed edge scalato.
+    pub fn is_recommended_bet_with_market(&self, prob: f64, odds: Option<f64>, is_scratched: bool) -> bool {
+        if is_scratched {
+            return false;
+        }
+        let Some(q) = odds.filter(|&q| q > 1.0 && q >= self.min_odds && q <= self.max_odds) else {
+            return false;
+        };
+        let edge = (prob * q - 1.0) * 100.0;
+        let eff_min_edge = self.min_edge_pct + self.edge_odds_slope.max(0.0) * q.ln();
+        prob >= self.min_prob && prob <= self.max_prob && edge >= eff_min_edge && edge <= self.max_edge_pct
+    }
+
+    /// Indica se un partente soddisfa le regole di puntata del modello sul mercato Vincente.
+    pub fn is_recommended_bet(&self, p: &RunnerPrediction) -> bool {
+        self.is_recommended_bet_with_market(p.prob_win_final, p.odds_current, p.is_scratched)
+    }
+
+    /// Restituisce fino a `max_bets_per_race` puntate consigliate per una corsa secondo `self.bet_market`;
+    /// se `track_models` è popolato e l'ippodromo non ha modello attivo, restituisce lista vuota.
     pub fn recommended_runners_for_race<'a>(&self, race: &'a RacePrediction) -> Vec<&'a RunnerPrediction> {
         let active: Vec<&RunnerPrediction> = race.predictions.iter().filter(|p| !p.is_scratched).collect();
         if active.is_empty() {
@@ -505,6 +633,25 @@ impl ModelParams {
             if aggio_pct > eff.max_race_aggio_pct {
                 return Vec::new();
             }
+        }
+        if self.bet_market == BetMarketKind::Place {
+            if race.place_slots < 2 {
+                return Vec::new();
+            }
+            let est_q = self.estimated_place_odds_for_race(race);
+            let mut cands: Vec<(&RunnerPrediction, f64)> = race
+                .predictions
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, p)| {
+                    let q = est_q[idx]?;
+                    eff.is_recommended_bet_with_market(p.prob_place_final, Some(q), p.is_scratched)
+                        .then_some((p, (p.prob_place_final * q - 1.0) * 100.0))
+                })
+                .collect();
+            cands.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            cands.truncate(eff.max_bets_per_race.max(1) as usize);
+            return cands.into_iter().map(|x| x.0).collect();
         }
         let mut cands: Vec<&RunnerPrediction> = active
             .into_iter()
@@ -730,8 +877,8 @@ mod tests {
         assert_eq!(nn.weights.len(), NN_PARAM_COUNT);
         assert!(nn.is_compatible());
         let feats = [
-            [1.5_f32, 0.8, 0.6, 0.0, 1.1, 0.9, 0.7, 0.4, 0.6, 0.5, 0.3, 0.4],
-            [-1.2_f32, -0.5, -0.5, 0.0, -0.9, -0.7, -0.5, -0.3, -0.5, -0.4, -0.2, -0.3],
+            [1.5_f32, 0.8, 0.6, 0.0, 1.1, 0.9, 0.7, 0.4, 0.6, 0.5, 0.3, 0.4, 0.6, 0.3, 0.4, 0.3],
+            [-1.2_f32, -0.5, -0.5, 0.0, -0.9, -0.7, -0.5, -0.3, -0.5, -0.4, -0.2, -0.3, -0.5, -0.3, -0.3, -0.2],
         ];
         let logits = nn.forward_logits(&feats);
         assert_eq!(logits.len(), 2);
@@ -743,9 +890,9 @@ mod tests {
     #[test]
     fn test_neural_attention_permutation_equivariant() {
         let nn = NeuralWeights::init_deterministic();
-        let a = [1.2_f32, 0.4, 0.5, 0.5, 0.8, 0.6, 0.3, 0.2, 0.6, 0.4, 0.1, 0.2];
-        let b = [-0.7_f32, -0.2, -0.1, 0.5, -0.5, -0.4, -0.2, -0.1, -0.4, -0.3, -0.1, -0.2];
-        let c = [0.3_f32, -0.6, 0.2, 0.5, 0.2, -0.1, 0.4, -0.3, 0.1, -0.1, 0.2, 0.0];
+        let a = [1.2_f32, 0.4, 0.5, 0.5, 0.8, 0.6, 0.3, 0.2, 0.6, 0.4, 0.1, 0.2, 0.5, 0.2, 0.3, 0.1];
+        let b = [-0.7_f32, -0.2, -0.1, 0.5, -0.5, -0.4, -0.2, -0.1, -0.4, -0.3, -0.1, -0.2, -0.3, -0.1, -0.2, -0.1];
+        let c = [0.3_f32, -0.6, 0.2, 0.5, 0.2, -0.1, 0.4, -0.3, 0.1, -0.1, 0.2, 0.0, 0.1, 0.0, 0.1, 0.0];
         let out_abc = nn.forward_logits(&[a, b, c]);
         let out_cab = nn.forward_logits(&[c, a, b]);
         assert!((out_abc[0] - out_cab[1]).abs() < 1e-6);
@@ -779,9 +926,14 @@ mod tests {
                 cal_shape_score: 0.72,
                 has_neural: true,
                 weight_hash: neural_weights_fingerprint(&seg_w),
-                model_label: "SA12 Paese/Disc".into(),
+                model_label: "SA16 Paese/Disc".into(),
                 skip_weights: seg_w.skip_weights().to_vec(),
                 linear_weights: [0.0; 4],
+                edge_odds_slope: 0.0,
+                skill_passed: true,
+                cal_ll_gain: 0.05,
+                max_prob: 1.0,
+                max_edge_pct: 100.0,
             },
         );
         assert_eq!(seg_w.skip_weights().len(), NN_INPUT_DIM);
@@ -841,8 +993,10 @@ mod tests {
                 softmax_temp: 1.2, market_weight: 0.3, min_edge_pct: 10.0, min_prob: 0.12,
                 min_odds: 1.8, max_odds: 10.0, max_race_aggio_pct: 30.0, max_bets_per_race: 2,
                 fit_races: 100, cal_shape_score: 0.4, has_neural: true,
-                weight_hash: neural_weights_fingerprint(&w_seg), model_label: "SA12 Paese/Disc".into(),
+                weight_hash: neural_weights_fingerprint(&w_seg), model_label: "SA16 Paese/Disc".into(),
                 skip_weights: w_seg.skip_weights().to_vec(), linear_weights: [0.0; 4],
+                edge_odds_slope: 0.0, skill_passed: true, cal_ll_gain: 0.02,
+                max_prob: 1.0, max_edge_pct: 100.0,
             },
         );
         p.track_models.insert(
@@ -852,17 +1006,38 @@ mod tests {
                 softmax_temp: 0.9, market_weight: 0.45, min_edge_pct: 4.0, min_prob: 0.10,
                 min_odds: 1.6, max_odds: 12.0, max_race_aggio_pct: 35.0, max_bets_per_race: 3,
                 fit_races: 40, cal_shape_score: 0.7, has_neural: true,
-                weight_hash: neural_weights_fingerprint(&w_trk), model_label: "SA12 Ippodromo".into(),
+                weight_hash: neural_weights_fingerprint(&w_trk), model_label: "SA16 Ippodromo".into(),
                 skip_weights: w_trk.skip_weights().to_vec(), linear_weights: [0.0; 4],
+                edge_odds_slope: 5.0, skill_passed: true, cal_ll_gain: 0.04,
+                max_prob: 1.0, max_edge_pct: 100.0,
+            },
+        );
+        p.track_models.insert(
+            track_segment_key("FRANCIA", Discipline::Trotto, "FR3"),
+            SegmentModelParams {
+                neural_weights: Some(w_trk.clone()),
+                softmax_temp: 0.9, market_weight: 0.90, min_edge_pct: 4.0, min_prob: 0.10,
+                min_odds: 1.6, max_odds: 12.0, max_race_aggio_pct: 35.0, max_bets_per_race: 3,
+                fit_races: 12, cal_shape_score: -0.2, has_neural: true,
+                weight_hash: neural_weights_fingerprint(&w_trk), model_label: "Astensione (Skill)".into(),
+                skip_weights: w_trk.skip_weights().to_vec(), linear_weights: [0.0; 4],
+                edge_odds_slope: 5.0, skill_passed: false, cal_ll_gain: -0.03,
+                max_prob: 1.0, max_edge_pct: 100.0,
             },
         );
         assert_ne!(neural_weights_fingerprint(&w_seg), neural_weights_fingerprint(&w_trk));
         let (eff_trk, lbl_trk) = p.effective_for_race("FRANCIA", Discipline::Trotto, "FR2");
-        assert_eq!(lbl_trk, "SA12 Ippodromo");
+        assert_eq!(lbl_trk, "SA16 Ippodromo");
         assert!((eff_trk.softmax_temp - 0.9).abs() < 1e-9);
+        assert!((eff_trk.edge_odds_slope - 5.0).abs() < 1e-9);
         assert_eq!(eff_trk.max_bets_per_race, 3);
         assert!(eff_trk.neural_weights.is_none());
         assert!(eff_trk.neural_weights_trotto.is_some());
+
+        let (eff_abstain, lbl_abstain) = p.effective_for_race("FRANCIA", Discipline::Trotto, "FR3");
+        assert_eq!(lbl_abstain, "Astensione (Skill)");
+        assert!(eff_abstain.neural_weights_trotto.is_none());
+        assert!(p.resolve_track_model("FRANCIA", Discipline::Trotto, "FR3").is_none());
 
         let (eff_miss, lbl_miss) = p.effective_for_race("FRANCIA", Discipline::Trotto, "FR99");
         assert_eq!(lbl_miss, "Non addestrato");
@@ -894,5 +1069,66 @@ mod tests {
             predictions: vec![mk_rp],
         };
         assert!(p.recommended_runners_for_race(&race_untrained).is_empty());
+
+        // Verifica slope quota sull'edge minimo: a quota 10 serve edge >= 5 + 10*ln(10) ≈ 28%
+        let slope_p = ModelParams { min_edge_pct: 5.0, edge_odds_slope: 10.0, min_prob: 0.05, min_odds: 1.5, max_odds: 20.0, ..Default::default() };
+        let mut rp_hi = race_untrained.predictions[0].clone();
+        rp_hi.odds_current = Some(10.0);
+        rp_hi.prob_win_final = 0.12; // edge +20% < 28%
+        assert!(!slope_p.is_recommended_bet(&rp_hi));
+        rp_hi.prob_win_final = 0.135; // edge +35% >= 28%
+        assert!(slope_p.is_recommended_bet(&rp_hi));
+    }
+
+    /// Verifica i tetti `max_prob`/`max_edge_pct` e la selezione delle puntate sul mercato Piazzato.
+    #[test]
+    fn test_max_caps_and_place_market_recommendations() {
+        let p = ModelParams {
+            min_edge_pct: 5.0,
+            max_edge_pct: 45.0,
+            min_prob: 0.10,
+            max_prob: 0.45,
+            min_odds: 1.2,
+            max_odds: 10.0,
+            bet_market: BetMarketKind::Place,
+            place_vig_slots2: 1.25,
+            place_vig_slots3: 1.25,
+            ..Default::default()
+        };
+        assert!(!p.is_recommended_bet_with_market(0.50, Some(2.5), false), "sopra max_prob");
+        assert!(!p.is_recommended_bet_with_market(0.30, Some(5.0), false), "sopra max_edge_pct (+50%)");
+        assert!(p.is_recommended_bet_with_market(0.30, Some(4.0), false), "edge +20% ammesso");
+
+        let mk_r = |hid: &str, pw: f64, pp: f64, q: f64| RunnerPrediction {
+            race_db_id: 1, race_date: "2026-12-28".into(), track_code: "IT1".into(),
+            track_name: "Roma".into(), discipline: Discipline::Galoppo, is_foreign: false,
+            race_number: 1, scheduled_time: "15:00".into(), race_name: "T".into(),
+            horse_id: hid.into(), horse_name: hid.into(), saddle_number: Some(1), draw_stall: None,
+            is_scratched: false, driver_jockey_name: None, trainer_name: None, recent_form_code: None,
+            odds_current: Some(q), odds_opening: Some(q), weight_kg: None, entry_distance_m: None,
+            rating_current: None, actual_finish: None, actual_finish_pos: None, actual_time_or_margin: None,
+            actual_tote_odds: None, actual_place_payout_eur: None, prob_win_stat: pw, prob_win_market: Some(pw),
+            prob_win_final: pw, prob_place_final: pp, place_slots: 2, fair_odds_stat: None,
+            fair_odds_final: None, value_edge_pct: None, rank_in_race: Some(1), model_score: 0.0,
+            features: FeatureBreakdown { form_z: 0.0, speed_class_z: 0.0, aptitude_z: 0.0, connections_z: 0.0, est_km_sec: None, eff_rating: None, history_runs_used: 0, layoff_days: None },
+        };
+        let race = RacePrediction {
+            race_db_id: 1, meeting_date: "2026-12-28".into(), track_code: "IT1".into(),
+            track_name: "Roma".into(), discipline: Discipline::Galoppo, is_foreign: false,
+            race_number: 1, scheduled_time: "15:00".into(), is_tqq: false, race_name: "T".into(),
+            race_category: None, prize_eur: None, distance_m: None, track_type: None, going: None,
+            has_result: false, win_payout_eur: None, place_payouts_text: None, exacta_payout_eur: None,
+            trio_payout_eur: None, active_runners: 4, place_slots: 2, market_weight_used: 0.5,
+            predictions: vec![
+                mk_r("FAV", 0.45, 0.78, 2.0),   // sopra max_prob 0.45
+                mk_r("VAL", 0.20, 0.40, 5.0),   // edge Place positivo dentro [0.10..0.45]
+                mk_r("MID", 0.20, 0.30, 4.5),
+                mk_r("LNG", 0.15, 0.20, 6.0),
+            ],
+        };
+        let est = p.estimated_place_odds_for_race(&race);
+        assert!(est.iter().all(Option::is_some));
+        let recs = p.recommended_runners_for_race(&race);
+        assert!(recs.iter().all(|r| r.horse_id != "FAV"));
     }
 }

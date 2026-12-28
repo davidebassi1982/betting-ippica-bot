@@ -1,7 +1,7 @@
 //! Definizione degli argomenti da riga di comando per `betting-ippica-bot`.
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use ippica_contracts::{Discipline, ScopeKind};
+use ippica_contracts::{BetMarketKind, Discipline, ScopeKind, StakingMode};
 use std::path::PathBuf;
 
 /// Ambito geografico delle corse da filtrare via CLI.
@@ -108,6 +108,40 @@ pub struct ArchiveArgs {
     pub concurrency: usize,
 }
 
+/// Parametro CLI per scegliere il mercato simulato nella WFO (`win` o `place`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum MarketArg {
+    Win,
+    Place,
+}
+
+impl MarketArg {
+    /// Converte l'argomento CLI in `BetMarketKind`.
+    pub fn to_market(self) -> BetMarketKind {
+        match self {
+            MarketArg::Win => BetMarketKind::Win,
+            MarketArg::Place => BetMarketKind::Place,
+        }
+    }
+}
+
+/// Parametro CLI per scegliere la strategia di staking (`flat` o `kelly`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum StakingArg {
+    Flat,
+    Kelly,
+}
+
+impl StakingArg {
+    /// Converte l'argomento CLI in `StakingMode`.
+    pub fn to_staking(self) -> StakingMode {
+        match self {
+            StakingArg::Flat => StakingMode::Flat,
+            StakingArg::Kelly => StakingMode::FractionalKelly,
+        }
+    }
+}
+
 /// Parametri per esecuzione Walk-Forward Optimization.
 #[derive(Debug, Clone, Args)]
 pub struct WfoArgs {
@@ -133,12 +167,39 @@ pub struct WfoArgs {
     /// Numero di epoche di addestramento per la rete neurale GPU.
     #[arg(long, default_value_t = 120)]
     pub nn_epochs: u32,
-    /// Peso massimo assegnabile al mercato nel blending residuo (`0.0..=0.95`).
-    #[arg(long, default_value_t = 0.70)]
+    /// Peso massimo assegnabile al mercato nel blending residuo (`0.0..=0.98`).
+    #[arg(long, default_value_t = 0.85)]
     pub max_market_weight: f64,
     /// Numero massimo di puntate consentite per singola corsa (`1..=10`).
     #[arg(long, default_value_t = 3)]
     pub max_bets_per_race: u32,
+    /// Mercato scommessa simulato (`win` o `place`).
+    #[arg(long, value_enum, default_value_t = MarketArg::Win)]
+    pub market: MarketArg,
+    /// Strategia di staking (`flat` o `kelly`).
+    #[arg(long, value_enum, default_value_t = StakingArg::Flat)]
+    pub staking: StakingArg,
+    /// Frazione di Kelly quando `--staking kelly` (`0.05..=0.50`).
+    #[arg(long, default_value_t = 0.15)]
+    pub kelly_fraction: f64,
+    /// Incremento dell'edge minimo percentuale per unità di `ln(quota)`.
+    #[arg(long, default_value_t = 4.0)]
+    pub edge_odds_slope: f64,
+    /// Disabilita il Skill & Abstention Gate per singolo ippodromo.
+    #[arg(long, default_value_t = false)]
+    pub no_skill_gate: bool,
+    /// Abilita la Blacklist OOS causale sugli ippodromi in perdita (`< -15%` su `>= 10` bet nei fold precedenti).
+    #[arg(long, default_value_t = false)]
+    pub causal_blacklist: bool,
+    /// Numero minimo di gare di fit richieste per addestrare un singolo ippodromo (`3..=200`).
+    #[arg(long, default_value_t = 5)]
+    pub min_fit_races: u32,
+    /// Probabilità massima percentuale per le puntate (`15.0..=100.0`).
+    #[arg(long, default_value_t = 100.0)]
+    pub max_prob_pct: f64,
+    /// Edge massimo percentuale per le puntate (`10.0..=500.0`).
+    #[arg(long, default_value_t = 100.0)]
+    pub max_edge_pct: f64,
 }
 
 /// Parametri per report offline da database SQLite.

@@ -5,9 +5,9 @@ use chrono::NaiveDate;
 use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, DatePickerButton, TableBuilder};
 use ippica_contracts::{
-    compute_wfo_windows, known_countries, ArchiveOverview, Discipline, GuiCommand, ModelParams,
-    RealBetPerformanceSummary, ScopeKind, SyncProgress, WfoConfig, WfoModelKind, WfoResult,
-    WfoRunRecord,
+    compute_wfo_windows, known_countries, ArchiveOverview, BetMarketKind, Discipline, GuiCommand,
+    ModelParams, RealBetPerformanceSummary, ScopeKind, StakingMode, SyncProgress, WfoConfig,
+    WfoModelKind, WfoResult, WfoRunRecord,
 };
 use std::collections::HashSet;
 
@@ -115,11 +115,11 @@ pub fn render_wfo_tab(
                     ui.label("Modello:");
                     egui::ComboBox::from_id_salt("wfo_model_kind")
                         .selected_text(match cfg.model_kind {
-                            WfoModelKind::NeuralGpu => "Rete Neurale GPU (SA12 per Ippodromo)",
+                            WfoModelKind::NeuralGpu => "Rete Neurale GPU (SA16/Lin16 per Ippodromo)",
                             WfoModelKind::LinearGrid => "Griglia Lineare (CPU per Ippodromo)",
                         })
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut cfg.model_kind, WfoModelKind::NeuralGpu, "Rete Neurale GPU (SA12 per Ippodromo)");
+                            ui.selectable_value(&mut cfg.model_kind, WfoModelKind::NeuralGpu, "Rete Neurale GPU (SA16/Lin16 per Ippodromo)");
                             ui.selectable_value(&mut cfg.model_kind, WfoModelKind::LinearGrid, "Griglia Lineare (CPU per Ippodromo)");
                         });
                     if cfg.model_kind == WfoModelKind::NeuralGpu {
@@ -127,7 +127,7 @@ pub fn render_wfo_tab(
                         ui.add(egui::DragValue::new(&mut cfg.nn_epochs).range(20..=400));
                     }
                     ui.label("Max Mercato:");
-                    ui.add(egui::DragValue::new(&mut cfg.max_market_weight).range(0.0..=0.95).speed(0.02).fixed_decimals(2));
+                    ui.add(egui::DragValue::new(&mut cfg.max_market_weight).range(0.0..=0.98).speed(0.02).fixed_decimals(2));
                     ui.separator();
                     ui.label("Paese:");
                     let country_lbl = cfg.country.as_deref().unwrap_or("Tutti i paesi");
@@ -146,6 +146,67 @@ pub fn render_wfo_tab(
                             ui.selectable_value(&mut cfg.discipline, Some(Discipline::Galoppo), "Galoppo");
                         });
                     ui.checkbox(&mut cfg.only_value_bets, "Solo Value");
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Mercato:");
+                    egui::ComboBox::from_id_salt("wfo_market_kind")
+                        .selected_text(cfg.bet_market.label())
+                        .width(86.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut cfg.bet_market, BetMarketKind::Win, "Vincente");
+                            ui.selectable_value(&mut cfg.bet_market, BetMarketKind::Place, "Piazzato");
+                        });
+                    ui.label("Staking:");
+                    egui::ComboBox::from_id_salt("wfo_staking_mode")
+                        .selected_text(cfg.staking_mode.label())
+                        .width(96.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut cfg.staking_mode, StakingMode::Flat, "Fisso");
+                            ui.selectable_value(&mut cfg.staking_mode, StakingMode::FractionalKelly, "Kelly Fraz.");
+                        });
+                    if cfg.staking_mode == StakingMode::FractionalKelly {
+                        ui.label("Kelly:");
+                        ui.add(egui::DragValue::new(&mut cfg.kelly_fraction).range(0.05..=0.50).speed(0.01).fixed_decimals(2));
+                    }
+                    ui.label("Slope Q:");
+                    ui.add(egui::DragValue::new(&mut cfg.edge_odds_slope).range(0.0..=30.0).speed(0.5).fixed_decimals(1));
+                    ui.checkbox(&mut cfg.enable_skill_gate, "Gate Skill");
+                    ui.checkbox(&mut cfg.enable_causal_blacklist, "Blacklist OOS");
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Min gare fit:");
+                    ui.add(egui::DragValue::new(&mut cfg.min_fit_races).range(3..=200));
+                    let sa_only = cfg.min_fit_races >= 40;
+                    let sa_txt = if sa_only { RichText::new("Solo SA16 ✓").color(Color32::LIGHT_GREEN).strong() } else { RichText::new("Solo SA16 (≥40)") };
+                    if ui.button(sa_txt).on_hover_text("Alterna tra 40 gare minime (solo SA16) e 5 gare (SA16 + Lin16)").clicked() {
+                        cfg.min_fit_races = if sa_only { 5 } else { 40 };
+                    }
+                    ui.separator();
+                    ui.label("Max P%:");
+                    ui.add(egui::DragValue::new(&mut cfg.max_prob_pct).range(15.0..=100.0).speed(1.0).fixed_decimals(0).suffix("%"))
+                        .on_hover_text("Tetto superiore alla probabilità stimata per evitare puntate overconfident sui favoriti");
+                    ui.label("Max Edge%:");
+                    ui.add(egui::DragValue::new(&mut cfg.max_edge_pct).range(10.0..=500.0).speed(2.0).fixed_decimals(0).suffix("%"))
+                        .on_hover_text("Tetto superiore all'edge stimato per filtrare outlier di modello");
+                    ui.separator();
+                    if ui.button(RichText::new("Preset Place Top (120/20)").color(Color32::from_rgb(90, 195, 255)).strong())
+                        .on_hover_text("Vincitore assoluto sweep (S3_P6_1bet_ep100: +22.68% ROI, H1/H2 +22.7%, Sharpe 2.32): Piazzato, 120/20 gg, Solo SA16 (≥40), 1 bet/corsa, Max P 30%, Max Edge 80%, Slope Q 6.0, Max Mercato 0.90, Fisso, Gate Skill ON, Blacklist OOS OFF, 100 epoche")
+                        .clicked()
+                    {
+                        cfg.bet_market = BetMarketKind::Place;
+                        cfg.backtest_window_days = 120;
+                        cfg.prediction_window_days = 20;
+                        cfg.min_fit_races = 40;
+                        cfg.max_bets_per_race = 1;
+                        cfg.max_prob_pct = 30.0;
+                        cfg.max_edge_pct = 80.0;
+                        cfg.edge_odds_slope = 6.0;
+                        cfg.max_market_weight = 0.90;
+                        cfg.staking_mode = StakingMode::Flat;
+                        cfg.enable_skill_gate = true;
+                        cfg.enable_causal_blacklist = false;
+                        cfg.nn_epochs = 100;
+                    }
                 });
                 ui.horizontal_wrapped(|ui| {
                     if ui.add_enabled(!busy, egui::Button::new("Esegui Walk-Forward Optimization")).clicked() {
@@ -183,13 +244,16 @@ pub fn render_wfo_tab(
                     ui.add(egui::ProgressBar::new(frac).desired_width((ui.available_width() - 8.0).max(240.0)).show_percentage().animate(wfo_running && !wfo_paused).text(text));
                 }
                 let mode_badge = if active_params.has_compatible_neural() {
-                    "[SA12 GPU per Ippodromo]"
+                    "[SA16/Lin16 GPU per Ippodromo]"
                 } else {
                     "[Modello Lineare per Ippodromo]"
                 };
+                let active_trks = active_params.track_models.values().filter(|t| t.skill_passed).count();
                 ui.label(RichText::new(format!(
-                    "{mode_badge} Ippodromi addestrati: {} | Max {}/corsa | Aggregazione algebrica Paese & Totale",
+                    "{mode_badge} Ippodromi attivi: {active_trks}/{} | {} / {} | Max {}/corsa",
                     active_params.track_models.len(),
+                    cfg.bet_market.label(),
+                    cfg.staking_mode.label(),
                     active_params.max_bets_per_race.max(1),
                 )).size(11.0).color(Color32::GRAY));
             });

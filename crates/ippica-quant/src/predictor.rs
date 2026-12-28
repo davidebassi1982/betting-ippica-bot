@@ -145,6 +145,9 @@ pub fn compute_race_predictions(ctx: &RaceContext, params: &ModelParams) -> Race
             let mut wf_vec = Vec::with_capacity(n_active);
             let mut whd_vec = Vec::with_capacity(n_active);
 
+            let mut raw_mkt_mv = Vec::with_capacity(n_active);
+            let mut raw_dist_d = Vec::with_capacity(n_active);
+
             for (k, rf) in raws.iter().enumerate() {
                 let run = &race.runners[rf.idx];
                 let prev_perfs: Vec<&PastPerformanceRow> = ctx
@@ -255,6 +258,28 @@ pub fn compute_race_predictions(ctx: &RaceContext, params: &ModelParams) -> Race
                     }
                 };
                 raw_prof.push(prof);
+                let mkt_mv = match (run.odds_opening, run.odds_current) {
+                    (Some(oo), Some(oc)) if oo > 1.0 && oc > 1.0 => (oo / oc).ln().clamp(-2.0, 2.0),
+                    _ => 0.0,
+                };
+                raw_mkt_mv.push(mkt_mv);
+
+                let prev_dists: Vec<f64> = prev_perfs.iter().filter_map(|p| p.distance_m.map(|d| d as f64)).collect();
+                let dist_pen = match (run.entry_distance_m.or(race.distance_m).map(|d| d as f64), (!prev_dists.is_empty()).then(|| weighted_decay_avg(&prev_dists, 0.78))) {
+                    (Some(cd), Some(ad)) => (-(cd - ad).abs() / 400.0).clamp(-2.5, 0.0),
+                    _ => 0.0,
+                };
+                let prev_goings: Vec<f64> = prev_perfs
+                    .iter()
+                    .filter(|p| p.going.is_some() || p.track_type.is_some())
+                    .map(|p| encode_going_score(p.going.as_deref(), p.track_type.as_deref()))
+                    .collect();
+                let going_pen = if !prev_goings.is_empty() {
+                    -0.30 * (going_score as f64 - weighted_decay_avg(&prev_goings, 0.78)).abs()
+                } else {
+                    0.0
+                };
+                raw_dist_d.push(dist_pen + going_pen);
             }
 
             let known_sp: Vec<f64> = raw_phys_speeds.iter().flatten().copied().collect();
@@ -263,6 +288,7 @@ pub fn compute_race_predictions(ctx: &RaceContext, params: &ModelParams) -> Race
             let mom_z = z_scores(&raw_mom);
             let jsw_z = z_scores(&raw_jsw);
             let prof_z = z_scores(&raw_prof);
+            let dist_dz = z_scores(&raw_dist_d);
 
             let race_x: Vec<[f32; NN_INPUT_DIM]> = (0..n_active)
                 .map(|k| {
@@ -279,6 +305,10 @@ pub fn compute_race_predictions(ctx: &RaceContext, params: &ModelParams) -> Race
                         mom_z[k] as f32,
                         jsw_z[k] as f32,
                         prof_z[k] as f32,
+                        raw_mkt_mv[k] as f32,
+                        dist_dz[k] as f32,
+                        0.0_f32, // Combo neutrale su single-race context live
+                        0.0_f32, // TrkBias neutrale senza storico gate completo
                     ]
                 })
                 .collect();

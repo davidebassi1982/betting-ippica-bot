@@ -153,7 +153,7 @@ pub fn load_historical_races(
 ) -> Result<Vec<HistoricalRaceRecord>> {
     let mut sql = String::from(
         "SELECT id, meeting_date, track_code, track_name, discipline, is_foreign,
-                race_number, prize_eur, distance_m, going, win_payout_eur
+                race_number, prize_eur, distance_m, track_type, going, win_payout_eur
          FROM races WHERE has_result=1",
     );
     match scope {
@@ -188,8 +188,9 @@ pub fn load_historical_races(
                 race_number: r.get::<_, i64>(6)? as u32,
                 prize_eur: r.get(7)?,
                 distance_m: r.get::<_, Option<i64>>(8)?.map(|v| v as u32),
-                going: r.get(9)?,
-                win_payout_eur: r.get(10)?,
+                track_type: r.get(9)?,
+                going: r.get(10)?,
+                win_payout_eur: r.get(11)?,
                 runners: Vec::new(),
             })
         })?
@@ -212,7 +213,8 @@ pub fn load_historical_races(
         "SELECT race_id, horse_id, horse_name, saddle_number, draw_stall, is_scratched,
                 entry_distance_m, weight_kg, rating_current, odds_current, actual_tote_odds,
                 actual_finish_pos, driver_jockey_slug, driver_jockey_name, trainer_slug,
-                trainer_name, recent_form_code, actual_time_or_margin, age, sex, equipment
+                trainer_name, recent_form_code, actual_time_or_margin, age, sex, equipment,
+                odds_opening, actual_place_payout_eur
          FROM race_entries
          ORDER BY race_id ASC, horse_id ASC",
     )?;
@@ -227,7 +229,10 @@ pub fn load_historical_races(
             is_scratched: r.get::<_, i32>(5)? != 0,
             entry_distance_m: r.get::<_, Option<i64>>(6)?.map(|v| v as u32),
             weight_kg: r.get(7)?, rating_current: r.get(8)?,
-            odds_pre_race: r.get(9)?, actual_tote_odds: r.get(10)?,
+            odds_pre_race: r.get(9)?,
+            odds_opening: r.get(21)?,
+            actual_tote_odds: r.get(10)?,
+            actual_place_payout_eur: r.get(22)?,
             actual_finish_pos: r.get::<_, Option<i64>>(11)?.map(|v| v as u32),
             actual_time_or_margin: r.get(17)?,
             driver_jockey_key: dj_key, trainer_key: tr_key, recent_form_code: r.get(16)?,

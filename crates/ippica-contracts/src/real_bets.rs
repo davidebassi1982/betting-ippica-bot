@@ -1,5 +1,6 @@
 //! Data model indipendente per il registro delle puntate reali e le relative metriche di performance.
 
+use crate::archive_wfo::BetMarketKind;
 use crate::domain::Discipline;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -64,6 +65,8 @@ pub struct NewRealBet {
     pub odds_played: f64,
     pub stake_eur: f64,
     pub notes: String,
+    #[serde(default)]
+    pub bet_market: BetMarketKind,
 }
 
 /// Record completo di una puntata reale salvata in `ippica_real_bets.db`.
@@ -91,6 +94,8 @@ pub struct RealBetRecord {
     pub expected_profit_eur: f64,
     pub notes: String,
     pub settled_at: Option<String>,
+    #[serde(default)]
+    pub bet_market: BetMarketKind,
 }
 
 /// Punto giornaliero della curva equity delle puntate reali liquidate.
@@ -258,6 +263,7 @@ mod tests {
             expected_profit_eur: ev,
             notes: String::new(),
             settled_at: None,
+            bet_market: BetMarketKind::Win,
         };
         let recs = vec![
             mk(1, "2026-12-25", RealBetStatus::Won, 10.0, 3.0, 20.0, 2.0),
