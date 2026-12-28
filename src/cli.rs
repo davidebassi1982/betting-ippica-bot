@@ -200,6 +200,9 @@ pub struct WfoArgs {
     /// Edge massimo percentuale per le puntate (`10.0..=500.0`).
     #[arg(long, default_value_t = 100.0)]
     pub max_edge_pct: f64,
+    /// Nel mercato Piazzato valuta solo le corse con payout ufficiali reali su tutti i piazzati.
+    #[arg(long, default_value_t = false)]
+    pub only_real_place_payouts: bool,
 }
 
 /// Parametri per report offline da database SQLite.

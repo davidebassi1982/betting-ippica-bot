@@ -172,6 +172,10 @@ pub fn render_wfo_tab(
                     ui.add(egui::DragValue::new(&mut cfg.edge_odds_slope).range(0.0..=30.0).speed(0.5).fixed_decimals(1));
                     ui.checkbox(&mut cfg.enable_skill_gate, "Gate Skill");
                     ui.checkbox(&mut cfg.enable_causal_blacklist, "Blacklist OOS");
+                    if cfg.bet_market == BetMarketKind::Place {
+                        ui.checkbox(&mut cfg.only_real_place_payouts, "Solo payout reali")
+                            .on_hover_text("Limita il WFO Piazzato alle sole corse in cui tutti i piazzati hanno il payout ufficiale SNAI (esclude stime sintetiche estere)");
+                    }
                 });
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Min gare fit:");

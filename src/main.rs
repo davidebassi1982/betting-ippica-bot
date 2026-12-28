@@ -275,6 +275,7 @@ fn main() -> Result<()> {
                 min_fit_races: a.min_fit_races.clamp(3, 200),
                 max_prob_pct: a.max_prob_pct.clamp(15.0, 100.0),
                 max_edge_pct: a.max_edge_pct.clamp(10.0, 500.0),
+                only_real_place_payouts: a.only_real_place_payouts,
             };
             let pause = std::sync::atomic::AtomicBool::new(false);
             let stop = std::sync::atomic::AtomicBool::new(false);

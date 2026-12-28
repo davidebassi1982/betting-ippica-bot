@@ -213,6 +213,8 @@ pub struct WfoConfig {
     pub max_prob_pct: f64,
     #[serde(default = "default_max_edge_pct")]
     pub max_edge_pct: f64,
+    #[serde(default)]
+    pub only_real_place_payouts: bool,
 }
 
 /// Epoche predefinite di addestramento per la rete neurale GPU.
@@ -293,6 +295,7 @@ impl Default for WfoConfig {
             min_fit_races: default_min_fit_races(),
             max_prob_pct: default_max_prob_pct(),
             max_edge_pct: default_max_edge_pct(),
+            only_real_place_payouts: false,
         }
     }
 }
@@ -555,6 +558,8 @@ pub struct WfoUiSettings {
     pub max_prob_pct: f64,
     #[serde(default = "default_max_edge_pct")]
     pub max_edge_pct: f64,
+    #[serde(default)]
+    pub only_real_place_payouts: bool,
 }
 
 impl WfoUiSettings {
@@ -583,6 +588,7 @@ impl WfoUiSettings {
             min_fit_races: cfg.min_fit_races.clamp(3, 200),
             max_prob_pct: cfg.max_prob_pct.clamp(15.0, 100.0),
             max_edge_pct: cfg.max_edge_pct.clamp(10.0, 500.0),
+            only_real_place_payouts: cfg.only_real_place_payouts,
         }
     }
 
@@ -609,6 +615,7 @@ impl WfoUiSettings {
         cfg.min_fit_races = self.min_fit_races.clamp(3, 200);
         cfg.max_prob_pct = self.max_prob_pct.clamp(15.0, 100.0);
         cfg.max_edge_pct = self.max_edge_pct.clamp(10.0, 500.0);
+        cfg.only_real_place_payouts = self.only_real_place_payouts;
     }
 }
 

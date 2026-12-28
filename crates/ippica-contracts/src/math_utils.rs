@@ -177,8 +177,12 @@ pub fn estimate_place_odds(market_place_prob: f64, place_vig: f64) -> f64 {
     (1.0 / (market_place_prob.max(0.04) * place_vig.clamp(1.05, 1.80))).clamp(1.05, 15.0)
 }
 
-/// Rimuove il margine del bookmaker (de-vig) da un vettore di quote opzionali se la copertura supera `min_coverage`.
-pub fn de_vig_odds(odds: &[Option<f64>], min_coverage: f64) -> Option<Vec<f64>> {
+/// Esponente empirico Power de-vig per correggere il Favorite-Longshot Bias su quote al totalizzatore/fisse.
+pub const MARKET_DEVIG_POWER: f64 = 1.15;
+
+/// Rimuove il margine del bookmaker (de-vig Power `p_i ∝ (1/q_i)^power`) da un vettore di quote opzionali
+/// se la copertura supera `min_coverage`.
+pub fn de_vig_odds_power(odds: &[Option<f64>], min_coverage: f64, power: f64) -> Option<Vec<f64>> {
     let n = odds.len();
     if n == 0 {
         return None;
@@ -188,12 +192,18 @@ pub fn de_vig_odds(odds: &[Option<f64>], min_coverage: f64) -> Option<Vec<f64>> 
         return None;
     }
     let max_odd = valid.iter().cloned().fold(0.0_f64, f64::max).max(10.0);
-    let inv: Vec<f64> = odds
+    let k = power.clamp(0.80, 1.50);
+    let weights: Vec<f64> = odds
         .iter()
-        .map(|&q| 1.0 / q.filter(|&v| v > 1.0).unwrap_or(max_odd * 1.25))
+        .map(|&q| (1.0 / q.filter(|&v| v > 1.0).unwrap_or(max_odd * 1.25)).powf(k))
         .collect();
-    let sum_inv: f64 = inv.iter().sum();
-    (sum_inv > 0.0).then(|| inv.into_iter().map(|v| v / sum_inv).collect())
+    let sum_w: f64 = weights.iter().sum();
+    (sum_w > 0.0).then(|| weights.into_iter().map(|v| v / sum_w).collect())
+}
+
+/// Rimuove il margine del bookmaker usando `de_vig_odds_power` con `MARKET_DEVIG_POWER = 1.15`.
+pub fn de_vig_odds(odds: &[Option<f64>], min_coverage: f64) -> Option<Vec<f64>> {
+    de_vig_odds_power(odds, min_coverage, MARKET_DEVIG_POWER)
 }
 
 /// Calcola deviazione standard campionaria di una serie di rendimenti giornalieri.
@@ -391,5 +401,16 @@ mod tests {
         assert!(st3[0] < raw3[0], "Il favorito top-3 deve diminuire con Stern");
         assert!(st3[4] > raw3[4], "L'outsider top-3 deve aumentare con Stern");
         assert!(estimate_place_odds(0.50, 1.25) < estimate_place_odds(0.50, 1.15));
+    }
+
+    /// Verifica che il de-vig Power (`k = 1.15`) sommi a `1.0`, alzi il favorito e abbassi gli outsider vs proporzionale.
+    #[test]
+    fn test_power_devig_corrects_favorite_longshot_bias() {
+        let odds = vec![Some(2.0), Some(4.0), Some(12.0), Some(25.0)];
+        let prop = de_vig_odds_power(&odds, 0.90, 1.0).unwrap();
+        let pow = de_vig_odds(&odds, 0.90).unwrap();
+        assert!((pow.iter().sum::<f64>() - 1.0).abs() < 1e-9);
+        assert!(pow[0] > prop[0], "Il favorito deve salire con Power de-vig");
+        assert!(pow[3] < prop[3], "Il longshot deve scendere con Power de-vig");
     }
 }

@@ -71,8 +71,13 @@ pub fn print_wfo_report(res: &WfoResult) {
     );
     let active_trks = res.recommended_today_params.track_models.values().filter(|t| t.skill_passed).count();
     let total_trks = res.recommended_today_params.track_models.len();
+    let real_pay_note = if res.config.bet_market == ippica_contracts::BetMarketKind::Place && res.config.only_real_place_payouts {
+        " | SoloPayReali: ON"
+    } else {
+        ""
+    };
     println!(
-        "Mercato: {} | Staking: {} | Slope Q: {:.1} | MinFit: {} | MaxP: {:.0}% | MaxEdge: {:.0}% | Gate Skill: {} | Blacklist OOS: {} | Ipp. attivi: {active_trks}/{total_trks}",
+        "Mercato: {} | Staking: {} | Slope Q: {:.1} | MinFit: {} | MaxP: {:.0}% | MaxEdge: {:.0}% | Gate Skill: {} | Blacklist OOS: {}{real_pay_note} | Ipp. attivi: {active_trks}/{total_trks}",
         res.config.bet_market.label(),
         res.config.staking_mode.label(),
         res.config.edge_odds_slope,

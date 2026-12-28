@@ -303,6 +303,7 @@ mod tests {
             min_fit_races: 40,
             max_prob_pct: 40.0,
             max_edge_pct: 60.0,
+            only_real_place_payouts: true,
         };
         save_wfo_settings(&conn, &saved, "2026-12-27T22:50:00Z").unwrap();
         let loaded = load_wfo_settings(&conn).unwrap().unwrap();

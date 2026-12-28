@@ -9,12 +9,12 @@ use wgpu::util::DeviceExt;
 
 const MAX_RUNNERS_PER_RACE: usize = 40;
 const MAX_GPU_RACES: usize = 40_000;
-const L2_DECAY: f32 = 1.5e-2;
+const L2_DECAY: f32 = 2.5e-2;
 const ATTN_SCALE: f32 = 0.353_553_38_f32; // 1.0 / sqrt(8.0)
 
 /// Scala la regolarizzazione L2 in modo inversamente proporzionale alla radice del campione per evitare overfitting nei segmenti piccoli.
 fn adaptive_l2_decay(num_races: usize) -> f32 {
-    (L2_DECAY * (1500.0 / num_races.max(20) as f32).sqrt()).clamp(L2_DECAY, 0.15)
+    (L2_DECAY * (2000.0 / num_races.max(20) as f32).sqrt()).clamp(L2_DECAY, 0.25)
 }
 
 const W_ENC_OFF: usize = 0;

@@ -95,6 +95,34 @@ pub struct WfoRawOutcome {
     pub calibration_bins: Vec<CalibrationBin>,
 }
 
+/// Aggio Piazzato empirico separato per corse italiane ed estere (2 e 3 posti pagati), stimato causalmente su `t-2`.
+#[derive(Debug, Clone, Copy)]
+struct T2PlaceVig {
+    it_s2: f64,
+    it_s3: f64,
+    foreign_s2: f64,
+    foreign_s3: f64,
+}
+
+impl Default for T2PlaceVig {
+    /// Restituisce gli aggi Place empirici predefiniti (`Italia` più alta, `Estero` più bassa).
+    fn default() -> Self {
+        Self { it_s2: 1.26, it_s3: 1.24, foreign_s2: 1.16, foreign_s3: 1.14 }
+    }
+}
+
+impl T2PlaceVig {
+    /// Restituisce l'aggio Piazzato corrispondente a `(is_foreign, slots)`.
+    fn vig_for(self, is_foreign: bool, slots: u32) -> f64 {
+        match (is_foreign, slots <= 2) {
+            (false, true) => self.it_s2,
+            (false, false) => self.it_s3,
+            (true, true) => self.foreign_s2,
+            (true, false) => self.foreign_s3,
+        }
+    }
+}
+
 /// Record precalcolato per velocizzare calibrazione temperatura/mercato e griglia soglie su `cal_idx`.
 struct CachedCalRace {
     res_logits: Vec<f64>,
@@ -102,9 +130,11 @@ struct CachedCalRace {
     market_probs: Option<Vec<f64>>,
     aggio_pct: f64,
     winner_pos: Option<usize>,
+    is_foreign: bool,
     place_slots: u32,
     placed_flags: Vec<bool>,
     place_payouts: Vec<Option<f64>>,
+    has_real_place_payouts: bool,
     weight: f64,
 }
 
@@ -366,17 +396,20 @@ fn median_or(mut vals: Vec<f64>, min_obs: usize, default: f64) -> f64 {
     } else {
         vals[mid]
     };
-    m.clamp(1.10, 1.50)
+    m.clamp(1.08, 1.50)
 }
 
-/// Stima causalmente dal solo batch `t-2` l'aggio empirico del mercato Piazzato per 2 e 3 posti pagati.
+/// Stima causalmente dal solo batch `t-2` l'aggio empirico del mercato Piazzato separando `Italia` ed `Estero`
+/// e differenziando corse a 2 e 3 posti pagati.
 fn compute_t2_place_vig(
     t2_idx: &[usize],
     races: &[HistoricalRaceRecord],
     use_tote_if_missing: bool,
-) -> (f64, f64) {
-    let mut v2 = Vec::new();
-    let mut v3 = Vec::new();
+) -> T2PlaceVig {
+    let mut it_v2 = Vec::new();
+    let mut it_v3 = Vec::new();
+    let mut fo_v2 = Vec::new();
+    let mut fo_v3 = Vec::new();
     for &idx in t2_idx {
         let race = &races[idx];
         let active: Vec<usize> = race
@@ -402,14 +435,21 @@ fn compute_t2_place_vig(
                 continue;
             };
             let implied = (1.0 / (pm_place[k].max(0.04) * pay)).clamp(1.02, 2.50);
-            if sl == 2 {
-                v2.push(implied);
-            } else {
-                v3.push(implied);
+            match (race.is_foreign, sl == 2) {
+                (false, true) => it_v2.push(implied),
+                (false, false) => it_v3.push(implied),
+                (true, true) => fo_v2.push(implied),
+                (true, false) => fo_v3.push(implied),
             }
         }
     }
-    (median_or(v2, 15, 1.26), median_or(v3, 15, 1.24))
+    let def = T2PlaceVig::default();
+    T2PlaceVig {
+        it_s2: median_or(it_v2, 15, def.it_s2),
+        it_s3: median_or(it_v3, 15, def.it_s3),
+        foreign_s2: median_or(fo_v2, 15, def.foreign_s2),
+        foreign_s3: median_or(fo_v3, 15, def.foreign_s3),
+    }
 }
 
 /// Assegna il peso inversamente proporzionale all'aggio `t-2` (priorità: ippodromo > segmento > globale).
@@ -516,23 +556,31 @@ fn precompute_cal_races(
                 raw_race_logits(race, &pit[idx], base, use_tote);
             let winner_pos = active.iter().position(|&ri| race.runners[ri].actual_finish_pos == Some(1));
             let place_slots = place_slots_for_field(active.len());
-            let placed_flags = active
+            let placed_flags: Vec<bool> = active
                 .iter()
                 .map(|&ri| race.runners[ri].actual_finish_pos.is_some_and(|p| p <= place_slots))
                 .collect();
-            let place_payouts = active
+            let place_payouts: Vec<Option<f64>> = active
                 .iter()
                 .map(|&ri| race.runners[ri].actual_place_payout_eur.filter(|&v| v > 1.0))
                 .collect();
+            let has_real_place_payouts = place_slots >= 2
+                && placed_flags.iter().any(|&f| f)
+                && placed_flags
+                    .iter()
+                    .zip(place_payouts.iter())
+                    .all(|(&pl, pay)| !pl || pay.is_some());
             CachedCalRace {
                 res_logits,
                 odds,
                 market_probs,
                 aggio_pct,
                 winner_pos,
+                is_foreign: race.is_foreign,
                 place_slots,
                 placed_flags,
                 place_payouts,
+                has_real_place_payouts,
                 weight: cal_weights.get(pos).copied().unwrap_or(1.0) as f64,
             }
         })
@@ -602,7 +650,7 @@ fn calibrate_temp_and_market_cached(
     }
     let (ref_temp, ref_wm) = (
         prev_params.map(|p| p.softmax_temp).unwrap_or(0.90),
-        prev_params.map(|p| p.market_weight).unwrap_or(0.75).min(cap),
+        prev_params.map(|p| p.market_weight).unwrap_or(0.85).min(cap),
     );
     let (mut mkt_ll_sum, mut mkt_w_sum) = (0.0_f64, 0.0_f64);
     for cr in cal_cache {
@@ -617,8 +665,8 @@ fn calibrate_temp_and_market_cached(
 
     let mut best_score = f64::INFINITY;
     let mut best_ll = f64::INFINITY;
-    let mut best_pair = (base.softmax_temp.clamp(0.25, 1.50), base.market_weight.min(cap));
-    for &temp in &[0.25, 0.45, 0.70, 0.90, 1.15, 1.50] {
+    let mut best_pair = (base.softmax_temp.clamp(0.15, 1.50), base.market_weight.min(cap));
+    for &temp in &[0.15, 0.25, 0.45, 0.70, 0.90, 1.15, 1.50] {
         for &wm in &wm_candidates {
             let (mut brier, mut ll, mut w_sum) = (0.0, 0.0, 0.0);
             for cr in cal_cache {
@@ -660,11 +708,11 @@ fn optimize_thresholds_cached(
     prev_params: Option<&ModelParams>,
     is_nn: bool,
     min_bets: usize,
-    t2_place_vig: (f64, f64),
+    t2_place_vig: T2PlaceVig,
 ) -> (ModelParams, f64, f64, usize) {
     let default_fb = match cfg.bet_market {
-        BetMarketKind::Place => (6.0, 0.14, 1.35, 6.0, 28.0),
-        BetMarketKind::Win => (6.0, 0.14, 2.0, 10.0, 28.0),
+        BetMarketKind::Place => (4.0, 0.14, 1.35, 4.5, 22.0),
+        BetMarketKind::Win => (4.0, 0.14, 1.9, 6.5, 22.0),
     };
     let fallback = prev_params
         .map(|p| (p.min_edge_pct, p.min_prob, p.min_odds, p.max_odds, p.max_race_aggio_pct))
@@ -678,8 +726,10 @@ fn optimize_thresholds_cached(
     base.max_prob = max_p;
     base.max_edge_pct = max_e;
     base.bet_market = cfg.bet_market;
-    base.place_vig_slots2 = t2_place_vig.0;
-    base.place_vig_slots3 = t2_place_vig.1;
+    base.place_vig_slots2 = t2_place_vig.it_s2;
+    base.place_vig_slots3 = t2_place_vig.it_s3;
+    base.foreign_place_vig_slots2 = t2_place_vig.foreign_s2;
+    base.foreign_place_vig_slots3 = t2_place_vig.foreign_s3;
     if !has_disjoint_cal || cal_cache.is_empty() {
         base.min_edge_pct = fallback.0;
         base.min_prob = fallback.1;
@@ -706,12 +756,12 @@ fn optimize_thresholds_cached(
                     })
                     .collect(),
                 BetMarketKind::Place => {
-                    if cr.place_slots < 2 {
+                    if cr.place_slots < 2 || (cfg.only_real_place_payouts && !cr.has_real_place_payouts) {
                         Vec::new()
                     } else if let Some(ref mp) = cr.market_probs {
                         let p_place = harville_place_probabilities(pf, cr.place_slots as usize);
                         let pm_place = harville_place_probabilities(mp, cr.place_slots as usize);
-                        let vig = if cr.place_slots <= 2 { t2_place_vig.0 } else { t2_place_vig.1 };
+                        let vig = t2_place_vig.vig_for(cr.is_foreign, cr.place_slots);
                         (0..pf.len())
                             .map(|k| {
                                 let q_sel = estimate_place_odds(pm_place[k], vig);
@@ -735,17 +785,17 @@ fn optimize_thresholds_cached(
     let (min_o_grid, max_o_grid, mp_grid, edge_grid, min_gap): (&[f64], &[f64], &[f64], &[f64], f64) =
         match cfg.bet_market {
             BetMarketKind::Place => (
-                &[1.20, 1.45, 1.80, 2.30],
-                &[3.5, 5.5, 9.0],
-                &[0.08, 0.14, 0.22, 0.30],
-                &[3.0, 6.0, 10.0, 15.0, 20.0],
+                &[1.15, 1.35, 1.65, 2.10],
+                &[3.0, 4.5, 7.0],
+                &[0.14, 0.22, 0.30, 0.40],
+                &[2.0, 4.0, 7.0, 11.0, 16.0],
                 0.5,
             ),
             BetMarketKind::Win => (
-                &[1.8, 2.3, 2.8],
-                &[6.5, 10.0, 15.0],
-                &[0.08, 0.14, 0.20, 0.26],
-                &[3.0, 6.0, 10.0, 15.0, 20.0, 25.0],
+                &[1.50, 1.90, 2.30],
+                &[4.5, 6.5, 10.0],
+                &[0.14, 0.20, 0.28, 0.36],
+                &[2.0, 4.0, 7.0, 11.0, 16.0, 22.0],
                 1.0,
             ),
         };
@@ -757,7 +807,7 @@ fn optimize_thresholds_cached(
     let mut best_prof = 0.0_f64;
     let mut best_bets = 0usize;
     let mut best_t = None;
-    for &max_agg in &[18.0, 22.0, 28.0, 55.0] {
+    for &max_agg in &[15.0, 18.0, 22.0, 28.0] {
         for &min_o in min_o_grid {
             for &max_o in max_o_grid {
                 if max_o <= min_o + min_gap { continue; }
@@ -902,7 +952,7 @@ fn optimize_on_train(
     t2_trk_aggio: &HashMap<String, f64>,
     t2_seg_aggio: &HashMap<(String, Discipline), f64>,
     t2_global_aggio: Option<f64>,
-    t2_place_vig: (f64, f64),
+    t2_place_vig: T2PlaceVig,
     races: &[HistoricalRaceRecord],
     pit: &[Vec<[f64; NN_INPUT_DIM]>],
     cfg: &WfoConfig,
@@ -926,8 +976,10 @@ fn optimize_on_train(
         max_prob: max_p,
         max_edge_pct: max_e,
         bet_market: cfg.bet_market,
-        place_vig_slots2: t2_place_vig.0,
-        place_vig_slots3: t2_place_vig.1,
+        place_vig_slots2: t2_place_vig.it_s2,
+        place_vig_slots3: t2_place_vig.it_s3,
+        foreign_place_vig_slots2: t2_place_vig.foreign_s2,
+        foreign_place_vig_slots3: t2_place_vig.foreign_s3,
         ..ModelParams::default()
     };
     if train_idx.is_empty() {
@@ -975,8 +1027,10 @@ fn optimize_on_train(
         max_race_aggio_pct: 28.0,
         max_bets_per_race: max_bpr,
         bet_market: cfg.bet_market,
-        place_vig_slots2: t2_place_vig.0,
-        place_vig_slots3: t2_place_vig.1,
+        place_vig_slots2: t2_place_vig.it_s2,
+        place_vig_slots3: t2_place_vig.it_s3,
+        foreign_place_vig_slots2: t2_place_vig.foreign_s2,
+        foreign_place_vig_slots3: t2_place_vig.foreign_s3,
         neural_weights: None,
         neural_weights_trotto: None,
         segment_models: BTreeMap::new(),
@@ -1163,8 +1217,10 @@ fn optimize_on_train(
         trk_base.max_prob = max_p;
         trk_base.max_edge_pct = max_e;
         trk_base.bet_market = cfg.bet_market;
-        trk_base.place_vig_slots2 = t2_place_vig.0;
-        trk_base.place_vig_slots3 = t2_place_vig.1;
+        trk_base.place_vig_slots2 = t2_place_vig.it_s2;
+        trk_base.place_vig_slots3 = t2_place_vig.it_s3;
+        trk_base.foreign_place_vig_slots2 = t2_place_vig.foreign_s2;
+        trk_base.foreign_place_vig_slots3 = t2_place_vig.foreign_s3;
         let (trk_tuned, trk_shape, skill_passed, cal_ll_gain, final_label) = match cal_by_trk.get(trk_k) {
             Some((ct_idx, ct_w)) if has_disjoint_cal && ct_idx.len() >= 4 => {
                 let trk_cal_cache = precompute_cal_races(ct_idx, ct_w, races, pit, &trk_base, cfg.use_tote_odds_if_missing);
@@ -1450,11 +1506,18 @@ pub fn run_walk_forward(
                 BetMarketKind::Win => (pf.clone(), odds.clone(), 1u32),
                 BetMarketKind::Place => {
                     let sl = place_slots_for_field(active.len());
-                    if sl < 2 {
+                    let all_placed_have_pay = sl >= 2
+                        && active.iter().any(|&ri| race.runners[ri].actual_finish_pos.is_some_and(|p| p <= sl))
+                        && active.iter().all(|&ri| {
+                            let r = &race.runners[ri];
+                            !r.actual_finish_pos.is_some_and(|p| p <= sl)
+                                || r.actual_place_payout_eur.is_some_and(|v| v > 1.0)
+                        });
+                    if sl < 2 || (cfg.only_real_place_payouts && !all_placed_have_pay) {
                         (vec![0.0; active.len()], vec![None; active.len()], sl)
                     } else {
                         let p_place = harville_place_probabilities(&pf, sl as usize);
-                        let vig = if sl <= 2 { t2_place_vig.0 } else { t2_place_vig.1 };
+                        let vig = t2_place_vig.vig_for(race.is_foreign, sl);
                         for (k, &pp) in p_place.iter().enumerate() {
                             if race.runners[active[k]].actual_finish_pos.is_some() {
                                 let bi = ((pp.clamp(0.0, 0.9999) * 10.0) as usize).min(9);
@@ -1973,7 +2036,7 @@ mod tests {
         let pit = vec![vec![[1.2; NN_INPUT_DIM], [-1.2; NN_INPUT_DIM]]; 6];
         let cfg = WfoConfig { backtest_window_days: 3, prediction_window_days: 2, today_date: "2026-12-05".into(), model_kind: WfoModelKind::NeuralGpu, enable_skill_gate: false, ..Default::default() };
         let hooks = WfoControlHooks { wait_if_paused_or_stopped: &|_| true, on_progress: &|_, _, _| {} };
-        let (params, _, ok) = optimize_on_train(&[0, 1, 2, 3, 4, 5], &HashMap::new(), &HashMap::new(), None, (1.26, 1.24), &races, &pit, &cfg, None, &dummy_trainer, "test", 0, 10, 10, &hooks);
+        let (params, _, ok) = optimize_on_train(&[0, 1, 2, 3, 4, 5], &HashMap::new(), &HashMap::new(), None, T2PlaceVig::default(), &races, &pit, &cfg, None, &dummy_trainer, "test", 0, 10, 10, &hooks);
         assert!(ok);
         assert!(params.neural_weights.is_none() && params.neural_weights_trotto.is_none());
         assert!(params.segment_models.is_empty());
@@ -2071,7 +2134,7 @@ mod tests {
         let idxs: Vec<usize> = (0..races.len()).collect();
         let cfg = WfoConfig { model_kind: WfoModelKind::NeuralGpu, nn_epochs: 10, enable_skill_gate: false, ..Default::default() };
         let hooks = WfoControlHooks { wait_if_paused_or_stopped: &|_| true, on_progress: &|_, _, _| {} };
-        let (params, _, ok) = optimize_on_train(&idxs, &HashMap::new(), &HashMap::new(), None, (1.26, 1.24), &races, &pit, &cfg, None, &trainer, "test", 0, 20, 20, &hooks);
+        let (params, _, ok) = optimize_on_train(&idxs, &HashMap::new(), &HashMap::new(), None, T2PlaceVig::default(), &races, &pit, &cfg, None, &trainer, "test", 0, 20, 20, &hooks);
         assert!(ok);
         assert_eq!(calls.get(), 2, "Deve addestrare un modello per FRANCIA|G|FR1 e uno per FRANCIA|T|FR1");
         assert!(params.neural_weights.is_none() && params.neural_weights_trotto.is_none());
@@ -2425,7 +2488,7 @@ mod tests {
         let idxs: Vec<usize> = (0..20).collect();
         let cfg = WfoConfig { model_kind: WfoModelKind::LinearGrid, min_fit_races: 40, enable_skill_gate: false, ..Default::default() };
         let hooks = WfoControlHooks { wait_if_paused_or_stopped: &|_| true, on_progress: &|_, _, _| {} };
-        let (params, _, ok) = optimize_on_train(&idxs, &HashMap::new(), &HashMap::new(), None, (1.26, 1.24), &races, &pit, &cfg, None, &dummy_trainer, "test", 0, 10, 10, &hooks);
+        let (params, _, ok) = optimize_on_train(&idxs, &HashMap::new(), &HashMap::new(), None, T2PlaceVig::default(), &races, &pit, &cfg, None, &dummy_trainer, "test", 0, 10, 10, &hooks);
         assert!(ok);
         assert!(params.track_models.is_empty(), "Con 20 gare (< 40) nessun ippodromo deve essere addestrato");
     }
@@ -2449,25 +2512,61 @@ mod tests {
         assert_eq!(sel, vec![2]);
     }
 
-    /// Verifica la stima causale `t-2` dell'aggio Place e il rispetto di `slots >= 2`.
+    /// Verifica la stima causale `t-2` separata Italia/Estero dell'aggio Place e il filtro `only_real_place_payouts`.
     #[test]
     fn test_wfo_place_t2_vig_and_native_place_calibration() {
         let mut t2 = Vec::new();
         for i in 0..20 {
             let mut r1 = mk_runner("A", 1, Some(2.4), Some(2.4), false, Some(1));
-            r1.actual_place_payout_eur = Some(1.35);
+            r1.actual_place_payout_eur = Some(1.30);
             let mut r2 = mk_runner("B", 2, Some(3.5), Some(3.5), false, Some(2));
-            r2.actual_place_payout_eur = Some(1.65);
+            r2.actual_place_payout_eur = Some(1.55);
             t2.push(HistoricalRaceRecord {
                 race_db_id: i, meeting_date: "2026-11-01".into(), track_code: "IT1".into(), track_name: "Roma".into(),
                 discipline: Discipline::Galoppo, is_foreign: false, race_number: i as u32 + 1,
                 prize_eur: Some(8000.0), distance_m: Some(1600), track_type: None, going: None, win_payout_eur: Some(2.4),
                 runners: vec![r1, r2, mk_runner("C", 3, Some(4.5), Some(4.5), false, Some(3)), mk_runner("D", 4, Some(8.0), Some(8.0), false, Some(4))],
             });
+            let mut f1 = mk_runner("E", 1, Some(2.4), Some(2.4), false, Some(1));
+            f1.actual_place_payout_eur = Some(1.45);
+            let mut f2 = mk_runner("F", 2, Some(3.5), Some(3.5), false, Some(2));
+            f2.actual_place_payout_eur = Some(1.75);
+            t2.push(HistoricalRaceRecord {
+                race_db_id: 100 + i, meeting_date: "2026-11-01".into(), track_code: "FR1".into(), track_name: "Vincennes".into(),
+                discipline: Discipline::Trotto, is_foreign: true, race_number: i as u32 + 1,
+                prize_eur: Some(10000.0), distance_m: Some(2100), track_type: None, going: None, win_payout_eur: Some(2.4),
+                runners: vec![f1, f2, mk_runner("G", 3, Some(4.5), Some(4.5), false, Some(3)), mk_runner("H", 4, Some(8.0), Some(8.0), false, Some(4))],
+            });
         }
         let idxs: Vec<usize> = (0..t2.len()).collect();
-        let (v2, v3) = compute_t2_place_vig(&idxs, &t2, true);
-        assert!((1.10..=1.50).contains(&v2), "v2 empirico atteso in [1.10, 1.50], ottenuto {v2}");
-        assert!((v3 - 1.24).abs() < 1e-9, "senza corse 8+ deve usare il default 1.24");
+        let vig = compute_t2_place_vig(&idxs, &t2, true);
+        assert!((1.08..=1.50).contains(&vig.it_s2), "it_s2 atteso in [1.08, 1.50], ottenuto {}", vig.it_s2);
+        assert!((1.08..=1.50).contains(&vig.foreign_s2), "foreign_s2 atteso in [1.08, 1.50], ottenuto {}", vig.foreign_s2);
+        assert!(vig.it_s2 > vig.foreign_s2, "Italia (payout più bassi) deve avere vig stimata maggiore dell'estero");
+        assert!((vig.it_s3 - 1.24).abs() < 1e-9);
+        assert!((vig.foreign_s3 - 1.14).abs() < 1e-9);
+
+        // Con only_real_place_payouts=true, corse senza actual_place_payout_eur sui piazzati generano 0 puntate
+        let start = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let races: Vec<_> = (0..16).map(|d| HistoricalRaceRecord {
+            race_db_id: d, meeting_date: (start + Duration::days(d)).format("%Y-%m-%d").to_string(),
+            track_code: "SE1".into(), track_name: "Solvalla".into(), discipline: Discipline::Trotto, is_foreign: true,
+            race_number: 1, prize_eur: Some(10000.0), distance_m: Some(2100), track_type: None, going: None, win_payout_eur: Some(2.5),
+            runners: vec![
+                mk_runner("A", 1, Some(3.0), Some(3.0), false, Some(2)),
+                mk_runner("B", 2, Some(2.5), Some(2.5), false, Some(1)),
+                mk_runner("C", 3, Some(4.5), Some(4.5), false, Some(3)),
+                mk_runner("D", 4, Some(8.0), Some(8.0), false, Some(4)),
+            ],
+        }).collect();
+        let pit = vec![vec![[1.2; NN_INPUT_DIM], [0.8; NN_INPUT_DIM], [-0.5; NN_INPUT_DIM], [-1.2; NN_INPUT_DIM]]; 16];
+        let cfg = WfoConfig {
+            backtest_window_days: 6, prediction_window_days: 5, today_date: "2026-12-16".into(),
+            model_kind: WfoModelKind::LinearGrid, bet_market: BetMarketKind::Place,
+            only_real_place_payouts: true, only_value_bets: false, enable_skill_gate: false, ..Default::default()
+        };
+        let hooks = WfoControlHooks { wait_if_paused_or_stopped: &|_| true, on_progress: &|_, _, _| {} };
+        let res = run_walk_forward(&races, &pit, &cfg, &dummy_trainer, &hooks).unwrap();
+        assert_eq!(res.bet_outcomes.len(), 0, "Con only_real_place_payouts=true deve saltare corse senza payout ufficiali");
     }
 }

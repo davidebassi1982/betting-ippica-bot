@@ -223,6 +223,16 @@ fn default_place_vig_2() -> f64 {
     1.26
 }
 
+/// Aggio Piazzato predefinito per corse estere con 2 posti pagati (4–7 partenti).
+fn default_foreign_place_vig_2() -> f64 {
+    1.16
+}
+
+/// Aggio Piazzato predefinito per corse estere con 3 posti pagati (8+ partenti).
+fn default_foreign_place_vig_3() -> f64 {
+    1.14
+}
+
 /// Aggio Piazzato predefinito per corse con 3 posti pagati (8+ partenti).
 fn default_place_vig_3() -> f64 {
     1.24
@@ -332,6 +342,10 @@ pub struct ModelParams {
     pub place_vig_slots2: f64,
     #[serde(default = "default_place_vig_3")]
     pub place_vig_slots3: f64,
+    #[serde(default = "default_foreign_place_vig_2")]
+    pub foreign_place_vig_slots2: f64,
+    #[serde(default = "default_foreign_place_vig_3")]
+    pub foreign_place_vig_slots3: f64,
     #[serde(default)]
     pub neural_weights: Option<NeuralWeights>,
     #[serde(default)]
@@ -364,6 +378,8 @@ impl Default for ModelParams {
             bet_market: BetMarketKind::Win,
             place_vig_slots2: default_place_vig_2(),
             place_vig_slots3: default_place_vig_3(),
+            foreign_place_vig_slots2: default_foreign_place_vig_2(),
+            foreign_place_vig_slots3: default_foreign_place_vig_3(),
             neural_weights: None,
             neural_weights_trotto: None,
             segment_models: std::collections::BTreeMap::new(),
@@ -557,12 +573,18 @@ impl ModelParams {
 }
 
 impl ModelParams {
-    /// Restituisce l'aggio Piazzato empirico in base al numero di posti pagati (2 o 3).
+    /// Restituisce l'aggio Piazzato empirico in base al numero di posti pagati (Italia).
     pub fn place_vig_for_slots(&self, slots: u32) -> f64 {
-        if slots <= 2 {
-            self.place_vig_slots2
-        } else {
-            self.place_vig_slots3
+        self.place_vig_for_race(false, slots)
+    }
+
+    /// Restituisce l'aggio Piazzato empirico separando corse italiane (`is_foreign = false`) ed estere.
+    pub fn place_vig_for_race(&self, is_foreign: bool, slots: u32) -> f64 {
+        match (is_foreign, slots <= 2) {
+            (false, true) => self.place_vig_slots2,
+            (false, false) => self.place_vig_slots3,
+            (true, true) => self.foreign_place_vig_slots2,
+            (true, false) => self.foreign_place_vig_slots3,
         }
     }
 
@@ -587,7 +609,7 @@ impl ModelParams {
             return out;
         };
         let pm_place = harville_place_probabilities(&mp, race.place_slots as usize);
-        let vig = self.place_vig_for_slots(race.place_slots);
+        let vig = self.place_vig_for_race(race.is_foreign, race.place_slots);
         for (k, &orig_i) in active_idx.iter().enumerate() {
             out[orig_i] = Some(estimate_place_odds(pm_place[k], vig));
         }
